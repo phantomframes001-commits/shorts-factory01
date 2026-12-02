@@ -14,8 +14,11 @@ jobs:
         with:
           node-version: 20
 
-      - name: Проверка ffmpeg
-        run: ffmpeg -version | head -n 1
+      - name: Установка ffmpeg
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 1
 
       - name: Стенд голоса
         working-directory: engine
