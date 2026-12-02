@@ -1,9 +1,13 @@
 // worker/src/index.js
-// Приём вебхука Telegram с проверкой секретного заголовка и белого списка Telegram ID.
-// Секреты задаются через `wrangler secret put` (не в коде, не в wrangler.toml):
+// Приём вебхука Telegram: белый список по ID, ответ в чат + запуск GitHub Actions (repository_dispatch).
+// Секреты (Settings -> Runtime variables and secrets), не в этом файле:
 //   TELEGRAM_BOT_TOKEN — токен бота от @BotFather
 //   ALLOWED_IDS        — JSON-массив разрешённых Telegram ID, например [5995234080]
-//   WEBHOOK_SECRET      — любая случайная строка, та же, что передана в setWebhook
+//   WEBHOOK_SECRET      — случайная строка, та же, что передана в setWebhook
+//   GITHUB_TOKEN        — fine-grained personal access token, права Actions: Read and write
+
+const GITHUB_OWNER = "phantomframes001-commits";
+const GITHUB_REPO = "shorts-factory01";
 
 export default {
   async fetch(request, env, ctx) {
@@ -14,7 +18,6 @@ export default {
       return new Response("method not allowed", { status: 405 });
     }
 
-    // Только Telegram знает этот секрет — он передаётся заголовком при каждом вызове вебхука.
     const secretHeader = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
     if (!env.WEBHOOK_SECRET || secretHeader !== env.WEBHOOK_SECRET) {
       return new Response("forbidden", { status: 403 });
@@ -24,7 +27,7 @@ export default {
     try {
       update = await request.json();
     } catch (e) {
-      return new Response("bad json", { status: 200 }); // 200, чтобы Telegram не повторял запрос
+      return new Response("bad json", { status: 200 });
     }
 
     const message = update.message || update.edited_message;
@@ -39,23 +42,41 @@ export default {
     try {
       allowed = JSON.parse(env.ALLOWED_IDS || "[]");
     } catch (e) {
-      allowed = []; // при ошибке парсинга — никого не пускаем (безопасный отказ)
+      allowed = [];
     }
 
     if (!allowed.includes(fromId)) {
-      // Чужой: отвечаем 200, но тихо, ничего не делаем и не пишем в чат.
       return new Response("ignored: not whitelisted", { status: 200 });
     }
 
+    // Определяем тип и, если есть, file_id — пригодится на шаге приёма видео-референса.
     let kind = "текст";
-    if (message.video) kind = "видео";
-    else if (message.document) kind = "документ";
-    else if (message.photo) kind = "фото";
+    let fileId = null;
+    if (message.video) {
+      kind = "видео";
+      fileId = message.video.file_id;
+    } else if (message.document) {
+      kind = "документ";
+      fileId = message.document.file_id;
+    } else if (message.photo && message.photo.length > 0) {
+      kind = "фото";
+      fileId = message.photo[message.photo.length - 1].file_id; // самое крупное превью
+    }
 
-    const replyText = `Принято. ID подтверждён. Тип сообщения: ${kind}.`;
+    const text = message.text || message.caption || null;
 
-    // Отвечаем Telegram сразу, а сообщение в чат отправляем в фоне — так вебхук не ждёт лишнего.
+    const replyText = `Принято. ID подтверждён. Тип сообщения: ${kind}. Запускаю проверку в GitHub Actions...`;
     ctx.waitUntil(sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, replyText));
+
+    // Толчок в GitHub Actions. Пока тестовый тип события — bot-message.
+    ctx.waitUntil(
+      triggerGithubAction(env.GITHUB_TOKEN, "bot-message", {
+        chat_id: String(chatId),
+        kind,
+        text: text ? text.slice(0, 500) : "",
+        file_id: fileId || "",
+      })
+    );
 
     return new Response("ok", { status: 200 });
   },
@@ -74,5 +95,32 @@ async function sendMessage(botToken, chatId, text) {
     }
   } catch (e) {
     console.error("Telegram sendMessage ошибка:", e.message);
+  }
+}
+
+async function triggerGithubAction(githubToken, eventType, payload) {
+  if (!githubToken) {
+    console.error("Нет GITHUB_TOKEN, dispatch не отправлен");
+    return;
+  }
+  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/dispatches`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "shorts-factory-bot",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ event_type: eventType, client_payload: payload }),
+    });
+    // GitHub отвечает 204 без тела при успехе
+    if (res.status !== 204) {
+      const t = await res.text().catch(() => "");
+      console.error("GitHub dispatch HTTP", res.status, t.slice(0, 300));
+    }
+  } catch (e) {
+    console.error("GitHub dispatch ошибка:", e.message);
   }
 }
