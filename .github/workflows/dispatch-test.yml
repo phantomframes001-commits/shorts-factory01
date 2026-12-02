@@ -1,0 +1,40 @@
+name: dispatch-test
+
+on:
+  repository_dispatch:
+    types: [bot-message]
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Подтверждение в Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          KIND: ${{ github.event.client_payload.kind }}
+          TEXT: ${{ github.event.client_payload.text }}
+          FILE_ID: ${{ github.event.client_payload.file_id }}
+        run: |
+          node -e '
+            const chatId = process.env.CHAT_ID;
+            const kind = process.env.KIND || "";
+            const text = process.env.TEXT || "";
+            const fileId = process.env.FILE_ID || "";
+            const msg = `Дошло из GitHub Actions.\nТип: ${kind}\nТекст: ${text || "(нет)"}\nfile_id: ${fileId || "(нет)"}`;
+            fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ chat_id: chatId, text: msg }),
+            }).then(async (res) => {
+              if (!res.ok) {
+                console.error("Telegram HTTP", res.status, await res.text());
+                process.exit(1);
+              }
+              console.log("Отправлено в Telegram");
+            }).catch((e) => {
+              console.error("Ошибка:", e.message);
+              process.exit(1);
+            });
+          '
