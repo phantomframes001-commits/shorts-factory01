@@ -33,18 +33,31 @@ jobs:
         run: npm run typecheck
 
       - name: Render
+        id: render
         run: |
           START=$(date +%s)
           npx remotion render src/index.ts TimerTest out/timer-test.mp4
           END=$(date +%s)
           test -s out/timer-test.mp4
           ls -lh out
+          echo "seconds=$((END-START))" >> "$GITHUB_OUTPUT"
           echo "Render time: $((END-START)) sec" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload video
+      - name: Upload video (запасной путь)
         uses: actions/upload-artifact@v4
         with:
           name: timer-test
           path: engine/out/timer-test.mp4
           retention-days: 3
-          
+
+      - name: Send video to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_OWNER_ID: "5995234080"
+          VIDEO_PATH: out/timer-test.mp4
+          VIDEO_WIDTH: "1080"
+          VIDEO_HEIGHT: "1920"
+          VIDEO_DURATION: "10"
+          CAPTION: "Тест #${{ github.run_number }}: рендер ${{ steps.render.outputs.seconds }} сек"
+        run: node scripts/send-telegram.mjs
+        
