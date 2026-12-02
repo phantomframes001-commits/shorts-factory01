@@ -1,0 +1,21 @@
+{
+  "name": "shorts-engine",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render:test": "remotion render src/index.ts TimerTest out/timer-test.mp4",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.200",
+    "remotion": "4.0.200",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "zod": "3.22.3"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.3",
+    "typescript": "5.5.4"
+  }
+}
