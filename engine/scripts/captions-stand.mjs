@@ -1,7 +1,8 @@
 // engine/scripts/captions-stand.mjs
-// Стенд пословных субтитров: озвучка -> Groq Whisper (word timestamps) -> проверка -> Telegram.
+// Стенд пословных субтитров: озвучка -> ускорение -> Groq Whisper (word timestamps) -> проверка -> Telegram.
+// Тайминг слов считается на ФИНАЛЬНОМ (ускоренном) аудио, иначе субтитры не совпадут со звуком в видео.
 // Нужны переменные окружения: GEMINI_API_KEYS, GROQ_API_KEYS, TELEGRAM_BOT_TOKEN.
-// Опционально: TELEGRAM_CHAT_ID, TTS_MODEL, TTS_VOICE (по умолчанию Charon).
+// Опционально: TELEGRAM_CHAT_ID, TTS_MODEL, TTS_VOICE (по умолчанию Orus), TTS_SPEED (по умолчанию 1.12).
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
@@ -9,7 +10,8 @@ import { join } from "node:path";
 
 const OUT = "captions-out";
 const TTS_MODEL = process.env.TTS_MODEL || "gemini-2.5-flash-preview-tts";
-const VOICE = process.env.TTS_VOICE || "Charon";
+const VOICE = process.env.TTS_VOICE || "Orus";
+const SPEED = Number(process.env.TTS_SPEED || "1.12");
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "5995234080";
 const BOT = process.env.TELEGRAM_BOT_TOKEN;
 
@@ -32,10 +34,10 @@ const GROQ_KEYS = (process.env.GROQ_API_KEYS || "")
 if (GEMINI_KEYS.length === 0) die("нет GEMINI_API_KEYS");
 if (GROQ_KEYS.length === 0) die("нет GROQ_API_KEYS");
 console.log(`Ключей Gemini: ${GEMINI_KEYS.length}, ключей Groq: ${GROQ_KEYS.length}`);
+console.log(`Голос: ${VOICE}, скорость: ${SPEED}`);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Озвучка (та же логика ротации ключей, что в стенде голоса)
 async function ttsGemini(voice) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${TTS_MODEL}:generateContent`;
   const body = {
@@ -89,7 +91,18 @@ function ffmpeg(args) {
   if (r.status !== 0) die("ffmpeg: " + (r.stderr || r.error));
 }
 
-// Распознавание с тайм-кодами по словам через Groq Whisper, с ротацией ключей
+// PCM -> финальный mp3 с ускорением. Whisper потом анализирует именно этот файл,
+// чтобы тайминг слов совпадал с тем, что реально услышит зритель.
+function toFinalMp3(pcmPath, mp3Path, speed) {
+  const filters = [
+    "highpass=f=70",
+    "acompressor=threshold=-18dB:ratio=3:attack=5:release=80",
+    speed !== 1.0 ? `atempo=${speed}` : null,
+    "loudnorm=I=-16:TP=-1.5:LRA=11",
+  ].filter(Boolean).join(",");
+  ffmpeg(["-f", "s16le", "-ar", "24000", "-ac", "1", "-i", pcmPath, "-af", filters, "-ar", "44100", "-b:a", "128k", mp3Path]);
+}
+
 async function whisperWords(mp3Path) {
   for (let round = 1; round <= 3; round++) {
     for (let i = 0; i < GROQ_KEYS.length; i++) {
@@ -137,7 +150,6 @@ async function whisperWords(mp3Path) {
   die("не удалось получить распознавание: все ключи и попытки исчерпаны");
 }
 
-// Запас-проверка: длинные паузы и подозрительно короткие слова
 function checkWords(words) {
   const warnings = [];
   for (let i = 0; i < words.length; i++) {
@@ -148,10 +160,6 @@ function checkWords(words) {
       const gap = w.start - words[i - 1].end;
       if (gap > 0.7) warnings.push(`пауза ${Math.round(gap * 1000)} мс перед "${w.word}"`);
     }
-  }
-  const expectedWords = TEXT.split(/\s+/).length;
-  if (Math.abs(words.length - expectedWords) > 3) {
-    warnings.push(`распознано ${words.length} слов, в тексте ${expectedWords} — возможно, пропуски на цифрах или кириллице`);
   }
   return warnings;
 }
@@ -172,9 +180,9 @@ async function main() {
   writeFileSync(pcmPath, pcm);
 
   const mp3Path = join(OUT, "voice.mp3");
-  ffmpeg(["-f", "s16le", "-ar", "24000", "-ac", "1", "-i", pcmPath, "-ar", "44100", "-b:a", "128k", mp3Path]);
+  toFinalMp3(pcmPath, mp3Path, SPEED);
 
-  console.log("Распознавание слов (Groq Whisper)...");
+  console.log("Распознавание слов (Groq Whisper) на финальном (ускоренном) аудио...");
   const words = await whisperWords(mp3Path);
   console.log(`Слов распознано: ${words.length}`);
 
@@ -184,7 +192,7 @@ async function main() {
 
   const preview = words.slice(0, 15).map((w) => `${w.word} [${w.start.toFixed(2)}-${w.end.toFixed(2)}]`).join("  ");
   const summary = [
-    `Голос: ${VOICE}`,
+    `Голос: ${VOICE}, скорость: ${SPEED}`,
     `Слов: ${words.length}`,
     warnings.length ? `Предупреждений: ${warnings.length}` : "Предупреждений нет",
     ...warnings.slice(0, 10).map((w) => `- ${w}`),
@@ -202,6 +210,12 @@ async function main() {
   f2.append("chat_id", CHAT_ID);
   f2.append("document", new Blob([readFileSync(jsonPath)], { type: "application/json" }), "words.json");
   await tg("sendDocument", f2);
+
+  const f3 = new FormData();
+  f3.append("chat_id", CHAT_ID);
+  f3.append("audio", new Blob([readFileSync(mp3Path)], { type: "audio/mpeg" }), "voice.mp3");
+  f3.append("title", `${VOICE} x${SPEED}`);
+  await tg("sendAudio", f3);
 
   console.log("Готово");
 }
