@@ -1,22 +1,18 @@
 // worker/src/index.js
-// Приём вебхука Telegram: белый список по ID, ответ в чат + запуск GitHub Actions (repository_dispatch).
-// Секреты (Settings -> Runtime variables and secrets), не в этом файле:
-//   TELEGRAM_BOT_TOKEN — токен бота от @BotFather
-//   ALLOWED_IDS        — JSON-массив разрешённых Telegram ID, например [5995234080]
-//   WEBHOOK_SECRET      — случайная строка, та же, что передана в setWebhook
-//   GITHUB_TOKEN        — fine-grained personal access token, права Actions: Read and write
+// Приём вебхука Telegram: белый список по ID, защита от дублей (dedup через KV),
+// единое прогресс-сообщение для видео (редактируется, не спамит), запуск GitHub Actions.
+// Секреты/переменные (Settings -> Runtime variables and secrets):
+//   TELEGRAM_BOT_TOKEN, ALLOWED_IDS, WEBHOOK_SECRET, GITHUB_TOKEN
+// Binding (Settings -> Bindings): DEDUP_KV
 
 const GITHUB_OWNER = "phantomframes001-commits";
 const GITHUB_REPO = "shorts-factory01";
+const DEDUP_TTL_SECONDS = 600;
 
 export default {
   async fetch(request, env, ctx) {
-    if (request.method === "GET") {
-      return new Response("ok", { status: 200 });
-    }
-    if (request.method !== "POST") {
-      return new Response("method not allowed", { status: 405 });
-    }
+    if (request.method === "GET") return new Response("ok", { status: 200 });
+    if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
 
     const secretHeader = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
     if (!env.WEBHOOK_SECRET || secretHeader !== env.WEBHOOK_SECRET) {
@@ -30,10 +26,16 @@ export default {
       return new Response("bad json", { status: 200 });
     }
 
-    const message = update.message || update.edited_message;
-    if (!message) {
-      return new Response("ignored: no message", { status: 200 });
+    const updateId = update.update_id;
+    if (updateId !== undefined && env.DEDUP_KV) {
+      const dedupKey = `update:${updateId}`;
+      const seen = await env.DEDUP_KV.get(dedupKey);
+      if (seen) return new Response("ignored: duplicate update", { status: 200 });
+      ctx.waitUntil(env.DEDUP_KV.put(dedupKey, "1", { expirationTtl: DEDUP_TTL_SECONDS }));
     }
+
+    const message = update.message || update.edited_message;
+    if (!message) return new Response("ignored: no message", { status: 200 });
 
     const fromId = message.from && message.from.id;
     const chatId = message.chat && message.chat.id;
@@ -44,43 +46,55 @@ export default {
     } catch (e) {
       allowed = [];
     }
+    if (!allowed.includes(fromId)) return new Response("ignored: not whitelisted", { status: 200 });
 
-    if (!allowed.includes(fromId)) {
-      return new Response("ignored: not whitelisted", { status: 200 });
-    }
-
-    // Определяем тип и, если есть, file_id — пригодится на шаге приёма видео-референса.
     let kind = "текст";
     let fileId = null;
-    if (message.video) {
-      kind = "видео";
-      fileId = message.video.file_id;
-    } else if (message.document) {
-      kind = "документ";
-      fileId = message.document.file_id;
-    } else if (message.photo && message.photo.length > 0) {
-      kind = "фото";
-      fileId = message.photo[message.photo.length - 1].file_id; // самое крупное превью
-    }
+    if (message.video) { kind = "видео"; fileId = message.video.file_id; }
+    else if (message.document) { kind = "документ"; fileId = message.document.file_id; }
+    else if (message.photo && message.photo.length > 0) { kind = "фото"; fileId = message.photo[message.photo.length - 1].file_id; }
 
     const text = message.text || message.caption || null;
+    const isVideo = kind === "видео";
 
-    const replyText = `Принято. ID подтверждён. Тип сообщения: ${kind}. Запускаю проверку в GitHub Actions...`;
-    ctx.waitUntil(sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, replyText));
-
-    // Толчок в GitHub Actions. Пока тестовый тип события — bot-message.
     ctx.waitUntil(
-      triggerGithubAction(env.GITHUB_TOKEN, "bot-message", {
-        chat_id: String(chatId),
-        kind,
-        text: text ? text.slice(0, 500) : "",
-        file_id: fileId || "",
-      })
+      (async () => {
+        if (isVideo) {
+          const initialText = buildProgressText(0, "Видео принято. Запускаю проверку в GitHub Actions...");
+          const sent = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, initialText);
+          const messageId = sent?.result?.message_id;
+
+          const diag = await triggerGithubAction(env.GITHUB_TOKEN, "bot-message", {
+            chat_id: String(chatId), kind, text: text ? text.slice(0, 500) : "", file_id: fileId || "",
+            progress_message_id: messageId ? String(messageId) : "",
+          });
+
+          if (messageId) {
+            await editMessage(env.TELEGRAM_BOT_TOKEN, chatId, messageId, buildProgressText(5, diag));
+          } else {
+            await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, diag);
+          }
+        } else {
+          const replyText = `Принято. ID подтверждён. Тип сообщения: ${kind}. Запускаю проверку в GitHub Actions...`;
+          await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, replyText);
+          const diag = await triggerGithubAction(env.GITHUB_TOKEN, "bot-message", {
+            chat_id: String(chatId), kind, text: text ? text.slice(0, 500) : "", file_id: fileId || "", progress_message_id: "",
+          });
+          await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, diag);
+        }
+      })()
     );
 
     return new Response("ok", { status: 200 });
   },
 };
+
+function buildProgressText(percent, statusLine) {
+  const safe = Math.max(0, Math.min(100, Math.round(percent)));
+  const filled = Math.round(safe / 10);
+  const bar = "🟩".repeat(filled) + "⬜".repeat(10 - filled);
+  return `Обработка референса\n${bar} ${safe}%\n\n${statusLine}`;
+}
 
 async function sendMessage(botToken, chatId, text) {
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
@@ -90,19 +104,36 @@ async function sendMessage(botToken, chatId, text) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text }),
     });
-    if (!res.ok) {
-      console.error("Telegram sendMessage HTTP", res.status, await res.text());
-    }
+    const json = await res.json().catch(() => null);
+    if (!res.ok) console.error("Telegram sendMessage HTTP", res.status, JSON.stringify(json));
+    return json;
   } catch (e) {
     console.error("Telegram sendMessage ошибка:", e.message);
+    return null;
+  }
+}
+
+async function editMessage(botToken, chatId, messageId, text) {
+  const url = `https://api.telegram.org/bot${botToken}/editMessageText`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId, text }),
+    });
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => "");
+      if (!bodyText.includes("message is not modified")) {
+        console.error("Telegram editMessage HTTP", res.status, bodyText);
+      }
+    }
+  } catch (e) {
+    console.error("Telegram editMessage ошибка:", e.message);
   }
 }
 
 async function triggerGithubAction(githubToken, eventType, payload) {
-  if (!githubToken) {
-    console.error("Нет GITHUB_TOKEN, dispatch не отправлен");
-    return;
-  }
+  if (!githubToken) return "GitHub dispatch: ОШИБКА — нет GITHUB_TOKEN.";
   const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/dispatches`;
   try {
     const res = await fetch(url, {
@@ -115,12 +146,10 @@ async function triggerGithubAction(githubToken, eventType, payload) {
       },
       body: JSON.stringify({ event_type: eventType, client_payload: payload }),
     });
-    // GitHub отвечает 204 без тела при успехе
-    if (res.status !== 204) {
-      const t = await res.text().catch(() => "");
-      console.error("GitHub dispatch HTTP", res.status, t.slice(0, 300));
-    }
+    if (res.status === 204) return "Запуск подтверждён GitHub Actions.";
+    const bodyText = await res.text().catch(() => "");
+    return `GitHub dispatch: ОШИБКА HTTP ${res.status}. ${bodyText.slice(0, 300)}`;
   } catch (e) {
-    console.error("GitHub dispatch ошибка:", e.message);
+    return `GitHub dispatch: ИСКЛЮЧЕНИЕ — ${e.message}`;
   }
 }
