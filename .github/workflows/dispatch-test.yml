@@ -34,6 +34,10 @@ jobs:
             });
           "
 
+      - name: Install ffmpeg
+        if: github.event.client_payload.kind == 'видео'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
       - name: Download reference video
         if: github.event.client_payload.kind == 'видео'
         env:
@@ -49,3 +53,11 @@ jobs:
           name: reference-video
           path: engine/tmp/reference.mp4
           retention-days: 3
+
+      - name: Analyze reference (hook/pacing)
+        if: github.event.client_payload.kind == 'видео'
+        env:
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+        run: node engine/scripts/analyze-reference.mjs
