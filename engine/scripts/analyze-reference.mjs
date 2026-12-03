@@ -1,55 +1,25 @@
 // engine/scripts/analyze-reference.mjs
-// Разбирает скачанный видео-референс на хук (0-4 сек) и темп смены кадров через Gemini Vision.
-// Переменные окружения:
-//   GEMINI_API_KEYS    — ключи Gemini через запятую (ротация при ошибке/лимите)
-//   TELEGRAM_BOT_TOKEN — токен бота
-//   CHAT_ID            — куда писать результат
-//   VIDEO_PATH         — путь к референсу (по умолчанию engine/tmp/reference.mp4)
-
 import { execSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { updateProgress, failProgress } from "./telegram-progress.mjs";
 
 const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "").split(",").map((k) => k.trim()).filter(Boolean);
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const CHAT_ID = process.env.CHAT_ID;
 const VIDEO_PATH = process.env.VIDEO_PATH || "engine/tmp/reference.mp4";
 const FRAMES_DIR = "engine/tmp/frames";
 
-if (GEMINI_KEYS.length === 0 || !BOT_TOKEN || !CHAT_ID) {
-  console.error("Нет обязательных переменных окружения (GEMINI_API_KEYS/TELEGRAM_BOT_TOKEN/CHAT_ID)");
+if (GEMINI_KEYS.length === 0) {
+  console.error("Нет GEMINI_API_KEYS");
   process.exit(1);
 }
 
-// Повтор при кратковременных сетевых сбоях (типичная flaky-проблема раннеров Actions).
 async function fetchWithRetry(url, options, retries = 2, delayMs = 1500) {
   let lastErr;
   for (let i = 0; i <= retries; i++) {
-    try {
-      return await fetch(url, options);
-    } catch (e) {
-      lastErr = e;
-      console.error(`fetch попытка ${i + 1} не удалась: ${e.message}${e.cause ? ` (cause: ${e.cause})` : ""}`);
-      if (i < retries) await new Promise((r) => setTimeout(r, delayMs));
-    }
+    try { return await fetch(url, options); }
+    catch (e) { lastErr = e; if (i < retries) await new Promise((r) => setTimeout(r, delayMs)); }
   }
   throw lastErr;
-}
-
-// Уведомление в Telegram не должно ронять весь скрипт, если само уведомление не прошло.
-async function sendMessage(text) {
-  try {
-    const res = await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: CHAT_ID, text }),
-    });
-    if (!res.ok) {
-      console.error("Telegram sendMessage HTTP", res.status, await res.text());
-    }
-  } catch (e) {
-    console.error("Telegram sendMessage не удалось (не фатально):", e.message);
-  }
 }
 
 function extractFrames() {
@@ -82,7 +52,7 @@ const PROMPT = `Ты анализируешь короткое вертикал�
 }`;
 
 async function callGemini(apiKey, parts) {
-    const model = "gemini-3.5-flash-lite";
+  const model = "gemini-3.5-flash-lite";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
   const res = await fetchWithRetry(url, {
     method: "POST",
@@ -101,35 +71,25 @@ function parseJsonLenient(text) {
 }
 
 async function main() {
-  await sendMessage("Анализирую референс: режу на кадры...");
+  await updateProgress(35, "Режу видео на кадры...");
   extractFrames();
 
   const { parts, usedFiles } = await loadFramesAsBase64();
   if (usedFiles.length === 0) {
-    await sendMessage("Анализ референса: ОШИБКА — кадры не извлеклись (ffmpeg не дал файлов).");
+    await failProgress("Анализ референса: ОШИБКА — кадры не извлеклись.");
     process.exit(1);
   }
 
-  await sendMessage(`Кадров извлечено: ${usedFiles.length}. Отправляю в Gemini...`);
+  await updateProgress(45, `Кадров извлечено: ${usedFiles.length}. Анализирую хук/темп через Gemini...`);
 
   let lastError = null;
   for (const key of GEMINI_KEYS) {
     try {
       const rawText = await callGemini(key, parts);
       const result = parseJsonLenient(rawText);
-      const summary = [
-        "Анализ референса готов:",
-        "",
-        `Хук (0-2 сек): ${result.hook_description}`,
-        `Сила хука: ${result.hook_strength}`,
-        `Смен кадра за 10 сек: ${result.estimated_cuts_per_10s}`,
-        `Темп: ${result.pacing_notes}`,
-        `Стиль: ${result.visual_style}`,
-        "",
-        `Вывод для сценариста: ${result.notes_for_scriptwriter}`,
-      ].join("\n");
-      await sendMessage(summary);
-      console.log("Готово:", summary);
+      await fs.writeFile("engine/tmp/analysis.json", JSON.stringify(result, null, 2));
+      await updateProgress(60, "Анализ готов. Передаю сценаристу...");
+      console.log("Готово: анализ сохранён");
       return;
     } catch (e) {
       lastError = e;
@@ -137,11 +97,11 @@ async function main() {
     }
   }
 
-  await sendMessage(`Анализ референса: ОШИБКА — все ключи Gemini не сработали. Последняя ошибка: ${lastError?.message}`);
+  await failProgress(`Анализ референса: ОШИБКА — все ключи Gemini не сработали. ${lastError?.message}`);
   process.exit(1);
 }
 
 main().catch(async (e) => {
-  await sendMessage(`Анализ референса: ИСКЛЮЧЕНИЕ — ${e.message}`);
+  await failProgress(`Анализ референса: ИСКЛЮЧЕНИЕ — ${e.message}`);
   process.exit(1);
 });
