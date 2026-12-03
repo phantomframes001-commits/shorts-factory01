@@ -1,4 +1,6 @@
 // engine/scripts/write-script.mjs
+// Сценарист-A (Gemini): пишет первый вариант сценария. Второй вариант пишет write-script-groq.mjs.
+// Финальный выбор делает cross-check.mjs (арбитр).
 import fs from "node:fs/promises";
 import { updateProgress, failProgress } from "./telegram-progress.mjs";
 
@@ -29,7 +31,7 @@ async function loadReferenceNotes() {
   }
 }
 
-function buildPrompt(worldBible, referenceNotes) {
+export function buildScriptPrompt(worldBible, referenceNotes) {
   return `Ты сценарист коротких вертикальных видео (40-80 секунд озвучки).
 
 МИР-БИБЛИЯ КАНАЛА (жёсткие рамки, не нарушать):
@@ -43,6 +45,7 @@ ${referenceNotes}
 - Хук в первые 2 секунды, по силе не слабее референса.
 - 5-9 сцен, каждая с РЕАЛЬНЫМ движением (камера/персонаж/фон/погода/свет).
 - Общая длительность озвучки 40-80 секунд (примерно 90-170 слов текста).
+- Никаких избитых штампов ("время уходит", "знания спасают жизнь" и подобных).
 
 Ответь СТРОГО в формате JSON без markdown-обёртки:
 {
@@ -69,7 +72,7 @@ async function callGemini(apiKey, prompt) {
   return text;
 }
 
-function parseJsonLenient(text) {
+export function parseJsonLenient(text) {
   return JSON.parse(text.replace(/```json/gi, "").replace(/```/g, "").trim());
 }
 
@@ -77,9 +80,9 @@ async function main() {
   const worldBible = JSON.parse(await fs.readFile(WORLD_BIBLE_PATH, "utf-8"));
   const referenceNotes = await loadReferenceNotes();
 
-  await updateProgress(70, `Пишу сценарий для канала "${worldBible.channel_id}"...`);
+  await updateProgress(60, "Сценарист A (Gemini) пишет вариант...");
 
-  const prompt = buildPrompt(worldBible, referenceNotes);
+  const prompt = buildScriptPrompt(worldBible, referenceNotes);
 
   let lastError = null;
   for (const key of GEMINI_KEYS) {
@@ -87,9 +90,9 @@ async function main() {
       const rawText = await callGemini(key, prompt);
       const result = parseJsonLenient(rawText);
 
-      await fs.writeFile("engine/tmp/script.json", JSON.stringify(result, null, 2));
-      await updateProgress(80, `Сценарий написан: "${result.title}". Передаю критику на проверку...`);
-      console.log("Готово:", result.title);
+      await fs.writeFile("engine/tmp/script-a.json", JSON.stringify(result, null, 2));
+      await updateProgress(65, `Вариант A готов: "${result.title}". Жду вариант B...`);
+      console.log("Готово: script-a.json,", result.title);
       return;
     } catch (e) {
       lastError = e;
@@ -97,11 +100,11 @@ async function main() {
     }
   }
 
-  await failProgress(`Сценарист: ОШИБКА — все ключи Gemini не сработали. ${lastError?.message}`);
+  await failProgress(`Сценарист A: ОШИБКА — все ключи Gemini не сработали. ${lastError?.message}`);
   process.exit(1);
 }
 
 main().catch(async (e) => {
-  await failProgress(`Сценарист: ИСКЛЮЧЕНИЕ — ${e.message}`);
+  await failProgress(`Сценарист A: ИСКЛЮЧЕНИЕ — ${e.message}`);
   process.exit(1);
 });
