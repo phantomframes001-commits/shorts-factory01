@@ -21,25 +21,46 @@ if (GEMINI_KEYS.length === 0 || !BOT_TOKEN || !CHAT_ID) {
   process.exit(1);
 }
 
+// Повтор при кратковременных сетевых сбоях (типичная flaky-проблема раннеров Actions).
+async function fetchWithRetry(url, options, retries = 2, delayMs = 1500) {
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return await fetch(url, options);
+    } catch (e) {
+      lastErr = e;
+      console.error(`fetch попытка ${i + 1} не удалась: ${e.message}${e.cause ? ` (cause: ${e.cause})` : ""}`);
+      if (i < retries) await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+// Уведомление в Telegram не должно ронять весь скрипт, если само уведомление не прошло.
 async function sendMessage(text) {
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: CHAT_ID, text }),
-  });
+  try {
+    const res = await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: CHAT_ID, text }),
+    });
+    if (!res.ok) {
+      console.error("Telegram sendMessage HTTP", res.status, await res.text());
+    }
+  } catch (e) {
+    console.error("Telegram sendMessage не удалось (не фатально):", e.message);
+  }
 }
 
 function extractFrames() {
   execSync(`mkdir -p ${FRAMES_DIR}`);
-  // Хук: первые 4 секунды плотнее — 2 кадра в секунду.
   execSync(`ffmpeg -y -i "${VIDEO_PATH}" -t 4 -vf fps=2 "${FRAMES_DIR}/hook_%02d.jpg"`, { stdio: "pipe" });
-  // Темп по всему ролику — 1 кадр на 2 секунды, не длиннее ~2 минут.
   execSync(`ffmpeg -y -i "${VIDEO_PATH}" -t 120 -vf fps=0.5 "${FRAMES_DIR}/pace_%03d.jpg"`, { stdio: "pipe" });
 }
 
 async function loadFramesAsBase64() {
   const files = (await fs.readdir(FRAMES_DIR)).sort();
-  const limited = files.slice(0, 26); // ограничиваем кадры ради стоимости токенов
+  const limited = files.slice(0, 26);
   const parts = [];
   for (const f of limited) {
     const buf = await fs.readFile(path.join(FRAMES_DIR, f));
@@ -63,7 +84,7 @@ const PROMPT = `Ты анализируешь короткое вертикал�
 async function callGemini(apiKey, parts) {
   const model = "gemini-2.5-flash";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ contents: [{ parts: [...parts, { text: PROMPT }] }] }),
