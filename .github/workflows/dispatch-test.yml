@@ -63,7 +63,7 @@ jobs:
           PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
         run: node engine/scripts/analyze-reference.mjs
 
-      - name: Write script
+      - name: Write script A (Gemini)
         if: github.event.client_payload.kind == 'видео'
         env:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
@@ -71,11 +71,21 @@ jobs:
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
         run: node engine/scripts/write-script.mjs
-      - name: Critic review
+
+      - name: Write script B (Groq)
+        if: github.event.client_payload.kind == 'видео'
+        env:
+          GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
+        run: node engine/scripts/write-script-groq.mjs
+
+      - name: Cross-check & pick winner
         if: github.event.client_payload.kind == 'видео'
         env:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
           PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
-        run: node engine/scripts/critic.mjs
+        run: node engine/scripts/cross-check.mjs
