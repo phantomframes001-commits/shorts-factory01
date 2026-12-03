@@ -5,11 +5,17 @@ on:
     types: [bot-message]
 
 jobs:
-  notify:
+  handle:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
-      - name: Подтверждение в Telegram
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Confirm text message
+        if: github.event.client_payload.kind != 'видео'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
@@ -17,24 +23,29 @@ jobs:
           TEXT: ${{ github.event.client_payload.text }}
           FILE_ID: ${{ github.event.client_payload.file_id }}
         run: |
-          node -e '
-            const chatId = process.env.CHAT_ID;
-            const kind = process.env.KIND || "";
-            const text = process.env.TEXT || "";
-            const fileId = process.env.FILE_ID || "";
-            const msg = `Дошло из GitHub Actions.\nТип: ${kind}\nТекст: ${text || "(нет)"}\nfile_id: ${fileId || "(нет)"}`;
-            fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ chat_id: chatId, text: msg }),
-            }).then(async (res) => {
-              if (!res.ok) {
-                console.error("Telegram HTTP", res.status, await res.text());
-                process.exit(1);
-              }
-              console.log("Отправлено в Telegram");
-            }).catch((e) => {
-              console.error("Ошибка:", e.message);
-              process.exit(1);
+          node -e "
+            fetch('https://api.telegram.org/bot' + process.env.TELEGRAM_BOT_TOKEN + '/sendMessage', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: process.env.CHAT_ID,
+                text: 'Дошло из GitHub Actions.\nТип: ' + process.env.KIND + '\nТекст: ' + (process.env.TEXT || '(нет)') + '\nfile_id: ' + (process.env.FILE_ID || '(нет)')
+              })
             });
-          '
+          "
+
+      - name: Download reference video
+        if: github.event.client_payload.kind == 'видео'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          FILE_ID: ${{ github.event.client_payload.file_id }}
+        run: node engine/scripts/download-reference.mjs
+
+      - name: Upload reference as artifact
+        if: github.event.client_payload.kind == 'видео'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reference-video
+          path: engine/tmp/reference.mp4
+          retention-days: 3
