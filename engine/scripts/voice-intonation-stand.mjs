@@ -1,7 +1,6 @@
 // engine/scripts/voice-intonation-stand.mjs
 // Тест интонаций: один и тот же текст, один голос (Orus) и одна скорость (x1.12),
-// но 4 разные текстовые инструкции по стилю подачи — чтобы на слух понять,
-// что Gemini TTS реально умеет менять в интонации, а что нет.
+// но 4 разные текстовые инструкции по стилю подачи.
 import { execSync } from "node:child_process";
 import fs from "node:fs/promises";
 
@@ -13,7 +12,6 @@ const VOICE = "Orus";
 const SPEED = 1.12;
 const BASE_TEXT = "Датчик в прихожей срывается в красную зону. Сеть мертва. До выброса ровно восемь минут.";
 
-// Четыре варианта инструкции по стилю — сам текст один и тот же, меняется только подача.
 const STYLES = [
   { label: "A", instruction: `Произнеси нейтрально и спокойно, как диктор новостей: "${BASE_TEXT}"` },
   { label: "B", instruction: `Произнеси с нарастающей тревогой и паникой в голосе, будто времени совсем не остаётся: "${BASE_TEXT}"` },
@@ -35,12 +33,12 @@ async function fetchWithRetry(url, options, retries = 2, delayMs = 1500) {
   throw lastErr;
 }
 
-async function sendMessage(text) {
+async function sendMessage(text, extra = {}) {
   try {
     await fetchWithRetry(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: CHAT_ID, text }),
+      body: JSON.stringify({ chat_id: CHAT_ID, text, ...extra }),
     });
   } catch (e) {
     console.error("sendMessage не удалось:", e.message);
@@ -93,7 +91,6 @@ async function main() {
         const finalPath = `engine/tmp/voice-test/${style.label}_final.mp3`;
 
         await fs.writeFile(rawPath, pcmBuffer);
-        // Gemini TTS отдаёт PCM 24kHz 16-bit mono — оборачиваем в WAV, затем ускоряем через ffmpeg.
         execSync(`ffmpeg -y -f s16le -ar 24000 -ac 1 -i "${rawPath}" "${wavPath}"`, { stdio: "pipe" });
         execSync(`ffmpeg -y -i "${wavPath}" -filter:a "atempo=${SPEED}" "${finalPath}"`, { stdio: "pipe" });
 
@@ -111,7 +108,7 @@ async function main() {
   }
 
   const answerKey = STYLES.map((s) => `${s.label} — ${s.instruction.split(":")[0]}`).join("\n");
-  await sendMessage(`Ответы (спойлер):\n\n<span class="tg-spoiler">${answerKey}</span>`, { parse_mode: "HTML" });
+  await sendMessage(`Ответы:\n\n<span class="tg-spoiler">${answerKey}</span>`, { parse_mode: "HTML" });
 
   console.log("Готово: тест интонаций завершён.");
 }
