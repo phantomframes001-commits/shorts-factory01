@@ -1,9 +1,4 @@
 // engine/scripts/critic.mjs
-// Критик: проверяет сценарий на соответствие мир-библии, наличие движения в каждой сцене,
-// отсутствие клише. Выносит вердикт approved/rejected с конкретными претензиями по сценам.
-// Переменные окружения:
-//   GEMINI_API_KEYS, WORLD_BIBLE_PATH (по умолчанию engine/world-bibles/survival_01.json)
-
 import fs from "node:fs/promises";
 import { finalizeProgress, failProgress, updateProgress } from "./telegram-progress.mjs";
 
@@ -35,20 +30,19 @@ ${JSON.stringify(script, null, 2)}
 
 ПРОВЕРЬ ПО ЧЕТЫРЁМ КРИТЕРИЯМ, строго:
 1. СООТВЕТСТВИЕ МИРУ: нарушает ли что-то из "disallowed" или "physics_rules" мира-библии?
-2. ДВИЖЕНИЕ В КАЖДОЙ СЦЕНЕ (КРИТИЧНО, обязательная проверка): у каждой сцены в поле "visual" должно быть явное, конкретное движение камеры/персонажа/фона/света/погоды. Если описание статично (просто "показан город" без движения) — это провал, видео будет выглядеть как слайд-шоу и зритель пролистнёт. Отметь номер каждой сцены без движения.
-3. КЛИШЕ: есть ли штампованные фразы ("время уходит", "сердце бьётся быстрее" и подобные избитые обороты), которые встречаются в сотнях подобных видео?
-4. ТЕМП И ХУК: соответствует ли хук первой сцены силе, заданной референсом? Не провисает ли темп в середине (сцены 3-5 часто проседают)?
+2. ДВИЖЕНИЕ В КАЖДОЙ СЦЕНЕ (КРИТИЧНО): у каждой сцены в поле "visual" должно быть явное движение камеры/персонажа/фона/света/погоды. Статичное описание — провал, отметь номер сцены.
+3. КЛИШЕ: штампованные фразы ("время уходит", "сердце бьётся быстрее" и подобные).
+4. ТЕМП И ХУК, а также ВНУТРЕННЯЯ ЛОГИЧЕСКАЯ НЕПРОТИВОРЕЧИВОСТЬ: не противоречит ли сценарий сам себе (например, совет в одной сцене противоречит действию в другой), не провисает ли темп.
 
 Ответь СТРОГО в формате JSON без markdown-обёртки:
 {
   "verdict": "approved" или "rejected",
   "overall_score": число от 1 до 10,
   "issues": [
-    { "scene_number": число или null (если проблема общая), "category": "world_rules|motion|cliche|pacing", "severity": "critical|minor", "complaint": "конкретная претензия, не общие слова" }
+    { "scene_number": число или null, "category": "world_rules|motion|cliche|pacing|logic", "severity": "critical|minor", "complaint": "конкретная претензия" }
   ],
   "summary": "короткий итог в 1-2 предложения"
 }
-Если сценарий хороший — issues может быть пустым массивом, verdict "approved".
 Выноси "rejected" только если есть хотя бы одна critical проблема.`;
 }
 
@@ -110,9 +104,13 @@ async function main() {
         .map((s) => `${s.scene_number}. [${s.estimated_seconds}с] ${s.narration}\n   Визуал: ${s.visual}`)
         .join("\n\n");
 
-      const finalText = `${formatVerdict(script, verdict)}\n\n---\nСценарий целиком:\n\n${scenesText}`;
+      const statusText = `${formatVerdict(script, verdict)}\n\n---\nСценарий целиком:\n\n${scenesText}`;
 
-      await finalizeProgress(finalText);
+      if (verdict.verdict === "approved") {
+        await updateProgress(88, statusText);
+      } else {
+        await finalizeProgress(statusText);
+      }
       console.log("Готово. Вердикт:", verdict.verdict, "Оценка:", verdict.overall_score);
       return;
     } catch (e) {
