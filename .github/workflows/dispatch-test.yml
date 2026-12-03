@@ -9,7 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -43,6 +42,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
           FILE_ID: ${{ github.event.client_payload.file_id }}
         run: node engine/scripts/download-reference.mjs
 
@@ -60,11 +60,14 @@ jobs:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
         run: node engine/scripts/analyze-reference.mjs
+
       - name: Write script
         if: github.event.client_payload.kind == 'видео'
         env:
           GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ github.event.client_payload.chat_id }}
+          PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
         run: node engine/scripts/write-script.mjs
