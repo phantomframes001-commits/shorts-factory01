@@ -1,6 +1,6 @@
 // engine/scripts/write-script.mjs
 import fs from "node:fs/promises";
-import { updateProgress, finalizeProgress, failProgress } from "./telegram-progress.mjs";
+import { updateProgress, finalizeProgress, failProgress } from "./telegram-progress.mjs";import { updateProgress, finalizeProgress, failProgress } from "./telegram-progress.mjs";
 
 const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "").split(",").map((k) => k.trim()).filter(Boolean);
 const WORLD_BIBLE_PATH = process.env.WORLD_BIBLE_PATH || "engine/world-bibles/survival_01.json";
@@ -86,14 +86,10 @@ async function main() {
     try {
       const rawText = await callGemini(key, prompt);
       const result = parseJsonLenient(rawText);
-      await fs.writeFile("engine/tmp/script.json", JSON.stringify(result, null, 2));
-
-      const scenesText = result.scenes
-        .map((s) => `${s.scene_number}. [${s.estimated_seconds}с] ${s.narration}\n   Визуал: ${s.visual}`)
-        .join("\n\n");
-
-      await finalizeProgress(`✅ Готово: "${result.title}" (~${result.total_estimated_seconds} сек)\n\n${scenesText}`);
+            await fs.writeFile("engine/tmp/script.json", JSON.stringify(result, null, 2));
+      await updateProgress(80, `Сценарий написан: "${result.title}". Передаю критику на проверку...`);
       console.log("Готово:", result.title);
+      return;
       return;
     } catch (e) {
       lastError = e;
