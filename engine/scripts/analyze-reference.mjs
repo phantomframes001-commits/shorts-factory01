@@ -1,4 +1,7 @@
 // engine/scripts/analyze-reference.mjs
+// Разбирает референс на хук/темп + сам распознаёт заметные приёмы (питомец-компаньон,
+// счётчик/таймер, интерактивный выбор в конце и т.п.) — без ручного описания словами.
+// Если видео пришло с подписью (caption) с числом просмотров/лайков — это тоже учитывается.
 import { execSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +9,7 @@ import { updateProgress, failProgress } from "./telegram-progress.mjs";
 
 const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "").split(",").map((k) => k.trim()).filter(Boolean);
 const VIDEO_PATH = process.env.VIDEO_PATH || "engine/tmp/reference.mp4";
+const ENGAGEMENT_NOTE = process.env.TEXT || "";
 const FRAMES_DIR = "engine/tmp/frames";
 
 if (GEMINI_KEYS.length === 0) {
@@ -39,25 +43,33 @@ async function loadFramesAsBase64() {
   return { parts, usedFiles: limited };
 }
 
-const PROMPT = `Ты анализируешь короткое вертикальное видео (референс для шортс) по кадрам, которые идут по порядку.
-Первые кадры (hook_*) — это первые ~4 секунды видео, остальные (pace_*) — примерно раз в 2 секунды по всему ролику.
+function buildPrompt() {
+  const engagementLine = ENGAGEMENT_NOTE.trim()
+    ? `\nДОПОЛНИТЕЛЬНО: пользователь указал про это видео: "${ENGAGEMENT_NOTE.trim()}" (может быть число просмотров/лайков или заметка — используй как сигнал, что именно сработало, если это похоже на метрику вовлечённости).`
+    : "";
+
+  return `Ты анализируешь короткое вертикальное видео (референс для шортс) по кадрам, которые идут по порядку.
+Первые кадры (hook_*) — это первые ~4 секунды видео, остальные (pace_*) — примерно раз в 2 секунды по всему ролику.${engagementLine}
+
 Ответь СТРОГО в формате JSON без markdown-обёртки:
 {
   "hook_description": "что происходит в первые 0-2 секунды, что цепляет внимание",
   "hook_strength": "сильный/средний/слабый и почему",
-  "estimated_cuts_per_10s": число (сколько смен кадра/сцены в среднем за 10 секунд),
-  "pacing_notes": "общее ощущение темпа — быстрый/медленный, равномерный или ускоряется",
-  "visual_style": "короткое описание стиля (2D, живое видео, текст на экране и т.п.)",
+  "estimated_cuts_per_10s": число,
+  "pacing_notes": "общее ощущение темпа",
+  "visual_style": "короткое описание стиля",
+  "techniques_detected": ["список конкретных приёмов, которые ты заметил — например: 'питомец-компаньон для эмпатии', 'счётчик/таймер на экране', 'интерактивный выбор в конце (ответь в комментариях)', 'прогресс-бар риска', 'инфографика вместо живой сцены' и т.п. Перечисли только то, что реально видно на кадрах."],
   "notes_for_scriptwriter": "1-2 практических вывода для своего сценария в этом темпе"
 }`;
+}
 
-async function callGemini(apiKey, parts) {
+async function callGemini(apiKey, parts, promptText) {
   const model = "gemini-3.5-flash-lite";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
   const res = await fetchWithRetry(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts: [...parts, { text: PROMPT }] }] }),
+    body: JSON.stringify({ contents: [{ parts: [...parts, { text: promptText }] }] }),
   });
   const json = await res.json();
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(json).slice(0, 300)}`);
@@ -67,7 +79,10 @@ async function callGemini(apiKey, parts) {
 }
 
 function parseJsonLenient(text) {
-  return JSON.parse(text.replace(/```json/gi, "").replace(/```/g, "").trim());
+  const cleaned = text.replace(/```json/gi, "").replace(/```/g, "").trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  return JSON.parse(cleaned.slice(start, end + 1));
 }
 
 async function main() {
@@ -80,16 +95,19 @@ async function main() {
     process.exit(1);
   }
 
-  await updateProgress(45, `Кадров извлечено: ${usedFiles.length}. Анализирую хук/темп через Gemini...`);
+  await updateProgress(45, `Кадров извлечено: ${usedFiles.length}. Анализирую хук/темп/приёмы через Gemini...`);
 
+  const prompt = buildPrompt();
   let lastError = null;
   for (const key of GEMINI_KEYS) {
     try {
-      const rawText = await callGemini(key, parts);
+      const rawText = await callGemini(key, parts, prompt);
       const result = parseJsonLenient(rawText);
       await fs.writeFile("engine/tmp/analysis.json", JSON.stringify(result, null, 2));
-      await updateProgress(60, "Анализ готов. Передаю сценаристу...");
-      console.log("Готово: анализ сохранён");
+
+      const techniques = (result.techniques_detected || []).join(", ") || "не найдено конкретных приёмов";
+      await updateProgress(60, `Анализ готов (приёмы: ${techniques}). Передаю сценаристу...`);
+      console.log("Готово: анализ сохранён. Приёмы:", techniques);
       return;
     } catch (e) {
       lastError = e;
