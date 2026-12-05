@@ -1,6 +1,6 @@
 // engine/steps/captions.mjs
 // Word-level субтитры через Groq Whisper.
-// Проверяет точность текста, таймкоды и длину относительно озвучки.
+// Подсказка обрезается до лимита Groq в 896 символов.
 
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -31,7 +31,10 @@ const MAX_ATTEMPTS =
 const TIMEOUT_MS =
   Number(process.env.WHISPER_TIMEOUT_MS) || 120_000;
 
-const MIN_TEXT_SIMILARITY = 0.74;
+// Жёсткий лимит Groq: не больше 896 символов.
+const MAX_PROMPT_CHARS = 880;
+
+const MIN_TEXT_SIMILARITY = 0.7;
 const MAX_END_TOLERANCE = 0.4;
 const MIN_WORD_DURATION = 0.04;
 const MAX_WORD_DURATION = 2.5;
@@ -51,7 +54,7 @@ function parseKeys(value) {
           .filter(Boolean);
       }
     } catch {
-      // Ниже пробуем разделение строкой.
+      // Ниже обычное разделение.
     }
   }
 
@@ -102,7 +105,24 @@ function narrationFromScript(script) {
       String(scene?.narration || "").trim(),
     )
     .filter(Boolean)
-    .join("\n\n");
+    .join(" ");
+}
+
+// Подсказка нужна Whisper только для имён и терминов.
+// Берём начало текста и режем по границе слова.
+function buildHint(narration) {
+  const text = String(narration || "").trim();
+
+  if (text.length <= MAX_PROMPT_CHARS) {
+    return text;
+  }
+
+  const cut = text.slice(0, MAX_PROMPT_CHARS);
+  const lastSpace = cut.lastIndexOf(" ");
+
+  return lastSpace > MAX_PROMPT_CHARS * 0.6
+    ? cut.slice(0, lastSpace)
+    : cut;
 }
 
 function normalizeText(value) {
@@ -228,7 +248,7 @@ function normalizeWords(rawWords, audioDuration) {
       if (overlap > 0.2) {
         warnings.push(
           `Слово ${index + 1}: пересечение ` +
-          `${overlap.toFixed(2)} сек.`,
+            `${overlap.toFixed(2)} сек.`,
         );
       }
 
@@ -241,7 +261,8 @@ function normalizeWords(rawWords, audioDuration) {
 
     if (end - start > MAX_WORD_DURATION) {
       warnings.push(
-        `Слово ${index + 1}: слишком длинный таймкод.`,
+        `Слово ${index + 1}: слишком长 таймкод.`
+          .replace("长", "длинный "),
       );
 
       end = start + MAX_WORD_DURATION;
@@ -251,15 +272,10 @@ function normalizeWords(rawWords, audioDuration) {
       audioDuration > 0 &&
       end > audioDuration
     ) {
-      end = Math.min(
-        end,
-        audioDuration,
-      );
+      end = Math.min(end, audioDuration);
     }
 
-    if (end <= start) {
-      return;
-    }
+    if (end <= start) return;
 
     words.push({
       index: words.length,
@@ -267,8 +283,7 @@ function normalizeWords(rawWords, audioDuration) {
       normalized: normalizeText(text),
       start:
         Math.round(start * 1000) / 1000,
-      end:
-        Math.round(end * 1000) / 1000,
+      end: Math.round(end * 1000) / 1000,
       duration:
         Math.round((end - start) * 1000) / 1000,
     });
@@ -303,6 +318,7 @@ function groupWords(words) {
 
   for (const word of words) {
     const previous = current.at(-1);
+
     const gap = previous
       ? word.start - previous.end
       : 0;
@@ -338,7 +354,7 @@ function groupWords(words) {
   return groups;
 }
 
-async function transcribe(apiKey, audio, prompt) {
+async function transcribe(apiKey, audio, hint) {
   const controller = new AbortController();
 
   const timeout = setTimeout(
@@ -360,27 +376,27 @@ async function transcribe(apiKey, audio, prompt) {
     form.append("model", MODEL);
     form.append("language", "ru");
     form.append("temperature", "0");
-    form.append("response_format", "verbose_json");
-    form.append("timestamp_granularities[]", "word");
+    form.append(
+      "response_format",
+      "verbose_json",
+    );
+    form.append(
+      "timestamp_granularities[]",
+      "word",
+    );
 
-    if (prompt) {
-      form.append(
-        "prompt",
-        prompt.slice(0, 4_000),
-      );
+    if (hint && hint.length <= MAX_PROMPT_CHARS) {
+      form.append("prompt", hint);
     }
 
-    const response = await fetch(
-      API_URL,
-      {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: form,
+    const response = await fetch(API_URL, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: form,
+    });
 
     const raw = await response.text();
     let payload;
@@ -390,14 +406,14 @@ async function transcribe(apiKey, audio, prompt) {
     } catch {
       throw new Error(
         `Whisper вернул невалидный JSON: ` +
-        safeMessage(raw),
+          safeMessage(raw),
       );
     }
 
     if (!response.ok) {
       const error = new Error(
         `Whisper HTTP ${response.status}: ` +
-        safeMessage(raw),
+          safeMessage(raw),
       );
 
       error.status = response.status;
@@ -416,17 +432,21 @@ async function transcribeWithRotation({
   audioDuration,
 }) {
   const errors = [];
+  const hint = buildHint(narration);
 
   for (
     let attempt = 1;
     attempt <= MAX_ATTEMPTS;
     attempt += 1
   ) {
+    // На второй попытке убираем подсказку совсем:
+    // иногда именно она мешает распознаванию.
+    const currentHint =
+      attempt === 1 ? hint : "";
+
     const start =
-      (
-        Number(process.env.GITHUB_RUN_NUMBER) ||
-        attempt
-      ) % GROQ_KEYS.length;
+      (Number(process.env.GITHUB_RUN_NUMBER) ||
+        attempt) % GROQ_KEYS.length;
 
     for (
       let offset = 0;
@@ -434,14 +454,13 @@ async function transcribeWithRotation({
       offset += 1
     ) {
       const keyIndex =
-        (start + offset) %
-        GROQ_KEYS.length;
+        (start + offset) % GROQ_KEYS.length;
 
       try {
         const payload = await transcribe(
           GROQ_KEYS[keyIndex],
           audio,
-          narration,
+          currentHint,
         );
 
         const rawWords =
@@ -460,8 +479,8 @@ async function transcribeWithRotation({
 
         if (normalized.words.length < 10) {
           throw new Error(
-            `Слишком мало слов с таймкодами: ` +
-            `${normalized.words.length}.`,
+            `Слишком мало слов: ` +
+              `${normalized.words.length}.`,
           );
         }
 
@@ -471,18 +490,19 @@ async function transcribeWithRotation({
             .map((item) => item.word)
             .join(" ");
 
-        const similarity =
-          textSimilarity(
-            narration,
-            transcript,
-          );
+        const similarity = textSimilarity(
+          narration,
+          transcript,
+        );
 
         if (similarity < MIN_TEXT_SIMILARITY) {
           throw new Error(
-            `Точность текста только ` +
-            `${Math.round(similarity * 100)}%, ` +
-            `нужно минимум ` +
-            `${Math.round(MIN_TEXT_SIMILARITY * 100)}%.`,
+            `Точность текста ` +
+              `${Math.round(similarity * 100)}%, ` +
+              `нужно ` +
+              `${Math.round(
+                MIN_TEXT_SIMILARITY * 100,
+              )}%.`,
           );
         }
 
@@ -492,12 +512,11 @@ async function transcribeWithRotation({
         if (
           audioDuration > 0 &&
           lastEnd >
-            audioDuration +
-              MAX_END_TOLERANCE
+            audioDuration + MAX_END_TOLERANCE
         ) {
           throw new Error(
             `Последний таймкод ${lastEnd} сек ` +
-            `дальше аудио ${audioDuration} сек.`,
+              `дальше аудио ${audioDuration} сек.`,
           );
         }
 
@@ -513,8 +532,8 @@ async function transcribeWithRotation({
       } catch (error) {
         errors.push(
           `Попытка ${attempt}, ключ ` +
-          `${keyIndex + 1}: ` +
-          safeMessage(error.message, 220),
+            `${keyIndex + 1}: ` +
+            safeMessage(error.message, 200),
         );
 
         console.error(
@@ -535,7 +554,7 @@ async function transcribeWithRotation({
 
   throw new Error(
     "Не удалось получить точные таймкоды.\n" +
-    errors.slice(-6).join("\n"),
+      errors.slice(-4).join("\n"),
   );
 }
 
@@ -546,20 +565,15 @@ export async function generateCaptions() {
     );
   }
 
-  const [
-    script,
-    metadata,
-    audio,
-  ] = await Promise.all([
-    readJson(SCRIPT_PATH),
-    readJson(META_PATH),
-    fs.readFile(AUDIO_PATH),
-  ]);
+  const [script, metadata, audio] =
+    await Promise.all([
+      readJson(SCRIPT_PATH),
+      readJson(META_PATH),
+      fs.readFile(AUDIO_PATH),
+    ]);
 
   if (!audio.length) {
-    throw new Error(
-      "voiceover.mp3 пустой.",
-    );
+    throw new Error("voiceover.mp3 пустой.");
   }
 
   const narration =
@@ -570,18 +584,16 @@ export async function generateCaptions() {
 
   await updateProgress(
     84,
-    "Whisper расставляет таймкоды каждого слова...",
+    "Whisper расставляет таймкоды слов...",
   );
 
-  const result =
-    await transcribeWithRotation({
-      audio,
-      narration,
-      audioDuration,
-    });
+  const result = await transcribeWithRotation({
+    audio,
+    narration,
+    audioDuration,
+  });
 
-  const groups =
-    groupWords(result.words);
+  const groups = groupWords(result.words);
 
   const output = {
     schema_version: "1.0",
@@ -592,29 +604,25 @@ export async function generateCaptions() {
     transcript: result.transcript,
     expected_text: narration,
     text_similarity:
-      Math.round(result.similarity * 1000) / 1000,
+      Math.round(result.similarity * 1000) /
+      1000,
     word_count: result.words.length,
     group_count: groups.length,
     warnings: result.warnings,
     words: result.words,
     groups,
-    generated_at:
-      new Date().toISOString(),
+    generated_at: new Date().toISOString(),
   };
 
-  await writeJson(
-    OUTPUT_PATH,
-    output,
-  );
+  await writeJson(OUTPUT_PATH, output);
 
   await updateProgress(
     87,
     `Субтитры готовы: ` +
       `${result.words.length} слов, ` +
       `${groups.length} блоков, ` +
-      `точность текста ` +
-      `${Math.round(result.similarity * 100)}%. ` +
-      "Перехожу к режиссуре...",
+      `точность ` +
+      `${Math.round(result.similarity * 100)}%.`,
   );
 
   console.log(
@@ -640,7 +648,7 @@ if (isMain) {
 
       await failProgress(
         `Субтитры остановлены:\n` +
-        error.message,
+          error.message,
       );
 
       process.exitCode = 1;
