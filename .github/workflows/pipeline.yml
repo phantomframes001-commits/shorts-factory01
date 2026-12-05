@@ -1,0 +1,124 @@
+name: pipeline
+
+on:
+  repository_dispatch:
+    types: [bot-message]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Режим прогона"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - script-only
+          - no-render
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pipeline-${{ github.event.client_payload.chat_id || github.actor }}
+  cancel-in-progress: false
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CHAT_ID: ${{ github.event.client_payload.chat_id }}
+      PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
+      FILE_ID: ${{ github.event.client_payload.file_id }}
+      KIND: ${{ github.event.client_payload.kind }}
+      TEXT: ${{ github.event.client_payload.text }}
+      WORLD_BIBLE_PATH: engine/world-bibles/survival_01.json
+      VIDEO_FPS: "30"
+      VIDEO_WIDTH: "1080"
+      VIDEO_HEIGHT: "1920"
+      REMOTION_CONCURRENCY: "2"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Chrome dependencies
+        run: |
+          sudo apt-get install -y \
+            libnss3 libdbus-1-3 libatk1.0-0 \
+            libasound2t64 libxrandr2 libxkbcommon0 \
+            libxfixes3 libxcomposite1 libxdamage1 \
+            libgbm1 libatk-bridge2.0-0 libcups2t64 \
+            libpango-1.0-0 libcairo2 || true
+
+      - name: Install dependencies
+        working-directory: engine
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Download reference video
+        if: github.event.client_payload.kind == 'видео'
+        run: node engine/scripts/download-reference.mjs
+        continue-on-error: true
+
+      - name: Analyze reference
+        if: github.event.client_payload.kind == 'видео'
+        run: node engine/scripts/analyze-reference.mjs
+        continue-on-error: true
+
+      - name: Run pipeline
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ "$MODE" = "script-only" ]; then
+            node engine/run.mjs --script-only
+          elif [ "$MODE" = "no-render" ]; then
+            node engine/run.mjs --no-render
+          else
+            node engine/run.mjs
+          fi
+
+      - name: Commit hook bank
+        if: always()
+        run: |
+          if [ -f engine/state/hook-bank.json ]; then
+            git config user.name "shorts-factory-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add engine/state/hook-bank.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Банк хуков: обновление после прогона"
+              git push
+            fi
+          fi
+        continue-on-error: true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            engine/tmp/*.json
+            engine/tmp/*.mp3
+            engine/tmp/final.mp4
+            engine/tmp/debug/*.json
