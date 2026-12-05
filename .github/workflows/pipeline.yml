@@ -32,11 +32,12 @@ jobs:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      CHAT_ID: ${{ github.event.client_payload.chat_id }}
+      CHAT_ID: ${{ github.event.client_payload.chat_id || secrets.TELEGRAM_CHAT_ID }}
       PROGRESS_MESSAGE_ID: ${{ github.event.client_payload.progress_message_id }}
       FILE_ID: ${{ github.event.client_payload.file_id }}
       KIND: ${{ github.event.client_payload.kind }}
       TEXT: ${{ github.event.client_payload.text }}
+      RUN_MODE: ${{ github.event.inputs.mode || 'full' }}
       WORLD_BIBLE_PATH: engine/world-bibles/survival_01.json
       VIDEO_FPS: "30"
       VIDEO_WIDTH: "1080"
@@ -87,14 +88,18 @@ jobs:
 
       - name: Run pipeline
         run: |
-          MODE="${{ github.event.inputs.mode }}"
-          if [ "$MODE" = "script-only" ]; then
+          if [ "$RUN_MODE" = "script-only" ]; then
             node engine/run.mjs --script-only
-          elif [ "$MODE" = "no-render" ]; then
+          elif [ "$RUN_MODE" = "no-render" ]; then
             node engine/run.mjs --no-render
           else
             node engine/run.mjs
           fi
+
+      - name: Send soundtrack preview
+        if: env.RUN_MODE == 'no-render'
+        run: node engine/scripts/send-soundtrack.mjs
+        continue-on-error: true
 
       - name: Commit hook bank
         if: always()
