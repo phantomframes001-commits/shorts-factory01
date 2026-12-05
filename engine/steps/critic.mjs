@@ -25,6 +25,7 @@ const WORLD_BIBLE_PATH =
 
 const MAX_ATTEMPTS = 3;
 const MAX_HOOKS = 20;
+const HOOK_MAX_WORDS = 12;
 
 const VALID_ROLES = new Set([
   "hook",
@@ -63,24 +64,18 @@ const CLICHES = [
 
 async function readJson(filePath, fallback = null) {
   try {
-    return JSON.parse(
-      await fs.readFile(filePath, "utf8"),
-    );
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
   } catch {
     return fallback;
   }
 }
 
 async function writeJson(filePath, value) {
-  await fs.mkdir(
-    filePath.split("/").slice(0, -1).join("/"),
-    { recursive: true },
-  );
+  await fs.mkdir(filePath.split("/").slice(0, -1).join("/"), {
+    recursive: true,
+  });
 
-  await fs.writeFile(
-    filePath,
-    JSON.stringify(value, null, 2),
-  );
+  await fs.writeFile(filePath, JSON.stringify(value, null, 2));
 }
 
 function clean(value) {
@@ -113,12 +108,7 @@ function similarity(left, right) {
   return common / (a.size + b.size - common);
 }
 
-function issue({
-  scene = null,
-  category,
-  severity,
-  complaint,
-}) {
+function issue({ scene = null, category, severity, complaint }) {
   return {
     scene_number: scene,
     category,
@@ -176,13 +166,17 @@ function deterministicIssues(script, hookBank) {
     );
   }
 
-  if (words(first.narration).length > 8) {
+  const hookWordCount = words(first.narration).length;
+
+  if (hookWordCount > HOOK_MAX_WORDS) {
     found.push(
       issue({
         scene: 1,
         category: "retention",
         severity: "critical",
-        complaint: "В хуке больше 8 значимых слов.",
+        complaint:
+          `В хуке ${hookWordCount} значимых слов, максимум ${HOOK_MAX_WORDS}. ` +
+          "Сожми первую фразу до короткого удара.",
       }),
     );
   }
@@ -267,8 +261,7 @@ function deterministicIssues(script, hookBank) {
   });
 
   const duration = scenes.reduce(
-    (sum, scene) =>
-      sum + (Number(scene.estimated_seconds) || 0),
+    (sum, scene) => sum + (Number(scene.estimated_seconds) || 0),
     0,
   );
 
@@ -307,12 +300,7 @@ function deterministicIssues(script, hookBank) {
   return found;
 }
 
-function buildPrompt({
-  worldBible,
-  script,
-  hookBank,
-  automaticIssues,
-}) {
+function buildPrompt({ worldBible, script, hookBank, automaticIssues }) {
   return `
 Ты строгий критик-редактор сюжетных вертикальных видео.
 Ты НЕ видишь референс и не должен с ним сравнивать.
@@ -338,6 +326,11 @@ ${JSON.stringify(automaticIssues, null, 2)}
 4. Удержание и логика: хук, open_loop, причинная цепочка,
    рост напряжения, отсутствие противоречий, cliffhanger.
 5. Оригинальность и конкретика относительно банка.
+
+ВАЖНО ПРО ХУК:
+- Хук — это только первая фраза первой сцены, не весь ролик.
+- Он должен быть коротким ударом, максимум ${HOOK_MAX_WORDS} значимых слов.
+- Это ограничение не относится к остальным фразам ролика.
 
 Если есть хотя бы одна critical-проблема:
 - verdict должен быть rejected;
@@ -440,36 +433,23 @@ async function saveApprovedHook(script, verdict) {
     saved_at: new Date().toISOString(),
   });
 
-  await writeJson(
-    HOOK_BANK_PATH,
-    safeBank.slice(-MAX_HOOKS),
-  );
+  await writeJson(HOOK_BANK_PATH, safeBank.slice(-MAX_HOOKS));
 }
 
 export async function criticScript() {
-  const worldBible = await readJson(
-    WORLD_BIBLE_PATH,
-    null,
-  );
-
+  const worldBible = await readJson(WORLD_BIBLE_PATH, null);
   let script = await readJson(SCRIPT_PATH, null);
   const hookBank = await readJson(HOOK_BANK_PATH, []);
 
   if (!worldBible || !script) {
-    throw new Error(
-      "Не найдена мир-библия или script.json.",
-    );
+    throw new Error("Не найдена мир-библия или script.json.");
   }
 
   const history = [];
   let finalVerdict = null;
   let approved = false;
 
-  for (
-    let attempt = 1;
-    attempt <= MAX_ATTEMPTS;
-    attempt += 1
-  ) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     await updateProgress(
       70 + attempt,
       attempt === 1
@@ -485,48 +465,36 @@ export async function criticScript() {
     const verdict = await callCritic({
       worldBible,
       script,
-      hookBank:
-        Array.isArray(hookBank) ? hookBank : [],
+      hookBank: Array.isArray(hookBank) ? hookBank : [],
       automaticIssues,
       attempt,
     });
 
-    const modelIssues = Array.isArray(verdict.issues)
-      ? verdict.issues
-      : [];
+    const modelIssues = Array.isArray(verdict.issues) ? verdict.issues : [];
+    const allIssues = [...automaticIssues, ...modelIssues];
 
-    const allIssues = [
-      ...automaticIssues,
-      ...modelIssues,
-    ];
-
-    const critical = allIssues.some(
-      (item) => item.severity === "critical",
-    );
+    const critical = allIssues.some((item) => item.severity === "critical");
 
     finalVerdict = {
       verdict:
         verdict.verdict === "approved" && !critical
           ? "approved"
           : "rejected",
-      overall_score:
-        Number(verdict.overall_score) || 0,
+      overall_score: Number(verdict.overall_score) || 0,
       issues: allIssues,
       ending_type:
         verdict.ending_type ||
         script.ending_type ||
         "неизвестно",
-      scene_complexity:
-        verdict.scene_complexity || [],
+      scene_complexity: verdict.scene_complexity || [],
     };
 
     history.push({
       attempt,
       verdict: finalVerdict.verdict,
       score: finalVerdict.overall_score,
-      critical_issues: allIssues.filter(
-        (item) => item.severity === "critical",
-      ).length,
+      critical_issues: allIssues.filter((item) => item.severity === "critical")
+        .length,
     });
 
     if (finalVerdict.verdict === "approved") {
@@ -534,10 +502,7 @@ export async function criticScript() {
       break;
     }
 
-    if (
-      attempt < MAX_ATTEMPTS &&
-      correctedScriptValid(verdict.corrected_script)
-    ) {
+    if (attempt < MAX_ATTEMPTS && correctedScriptValid(verdict.corrected_script)) {
       script = verdict.corrected_script;
       await writeJson(SCRIPT_PATH, script);
       continue;
@@ -547,11 +512,10 @@ export async function criticScript() {
   }
 
   const output = {
-    schema_version: "2.0",
+    schema_version: "2.1",
     ...finalVerdict,
     history,
-    approved_at:
-      approved ? new Date().toISOString() : null,
+    approved_at: approved ? new Date().toISOString() : null,
   };
 
   await writeJson(VERDICT_PATH, output);
@@ -562,15 +526,13 @@ export async function criticScript() {
       .slice(0, 5)
       .map(
         (item) =>
-          `• ${item.scene_number
-            ? `Сцена ${item.scene_number}: `
-            : ""}${item.complaint}`,
+          `• ${item.scene_number ? `Сцена ${item.scene_number}: ` : ""}` +
+          item.complaint,
       )
       .join("\n");
 
     await failProgress(
-      `Сценарий честно отклонён после ` +
-        `${history.length} проверок.\n\n` +
+      `Сценарий честно отклонён после ${history.length} проверок.\n\n` +
         (complaints || "Критические проблемы не сняты."),
     );
 
@@ -581,9 +543,7 @@ export async function criticScript() {
 
   await updateProgress(
     76,
-    `Критик одобрил сценарий: ` +
-      `${finalVerdict.overall_score}/10. ` +
-      "Перехожу к озвучке...",
+    `Критик одобрил сценарий: ${finalVerdict.overall_score}/10. Перехожу к озвучке...`,
   );
 
   console.log(
@@ -608,9 +568,7 @@ if (isMain) {
     })
     .catch(async (error) => {
       console.error(error);
-      await failProgress(
-        `Критик остановлен:\n${error.message}`,
-      );
+      await failProgress(`Критик остановлен:\n${error.message}`);
       process.exitCode = 1;
     });
 }
