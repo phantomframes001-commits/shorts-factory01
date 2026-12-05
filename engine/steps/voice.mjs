@@ -1,7 +1,6 @@
 // engine/steps/voice.mjs
-// Генерация единой озвучки через Gemini TTS.
-// Голос Fenrir, скорость x1.12.
-// Проверяет вердикт критика, размер аудио и реальную длительность.
+// Озвучка через Gemini TTS. Голос Fenrir.
+// Скорость 1.05: чуть энергичнее, но без скорострела.
 
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
@@ -23,20 +22,17 @@ const WAV_PATH = "engine/tmp/voiceover.wav";
 const MP3_PATH = "engine/tmp/voiceover.mp3";
 const META_PATH = "engine/tmp/voice-metadata.json";
 
-const GEMINI_KEYS = parseKeys(
-  process.env.GEMINI_API_KEYS,
-);
+const GEMINI_KEYS = parseKeys(process.env.GEMINI_API_KEYS);
 
 const MODEL =
   process.env.GEMINI_TTS_MODEL ||
   "gemini-2.5-flash-preview-tts";
 
 const VOICE =
-  process.env.GEMINI_TTS_VOICE ||
-  "Fenrir";
+  process.env.GEMINI_TTS_VOICE || "Fenrir";
 
-const SPEED =
-  Number(process.env.VOICE_SPEED) || 1.12;
+// 1.05 = слегка бодрее обычной речи, но не скорострел.
+const SPEED = Number(process.env.VOICE_SPEED) || 1.05;
 
 const MAX_ATTEMPTS =
   Number(process.env.TTS_MAX_ATTEMPTS) || 3;
@@ -55,7 +51,6 @@ function parseKeys(value) {
   if (raw.startsWith("[")) {
     try {
       const parsed = JSON.parse(raw);
-
       if (Array.isArray(parsed)) {
         return parsed
           .map(String)
@@ -63,7 +58,7 @@ function parseKeys(value) {
           .filter(Boolean);
       }
     } catch {
-      // Ниже пробуем обычное разделение.
+      // Ниже обычное разделение.
     }
   }
 
@@ -74,9 +69,7 @@ function parseKeys(value) {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) =>
-    setTimeout(resolve, ms),
-  );
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function safeMessage(value, max = 400) {
@@ -86,83 +79,76 @@ function safeMessage(value, max = 400) {
 }
 
 async function readJson(filePath) {
-  return JSON.parse(
-    await fs.readFile(filePath, "utf8"),
-  );
+  return JSON.parse(await fs.readFile(filePath, "utf8"));
 }
 
 async function writeJson(filePath, value) {
-  await fs.mkdir("engine/tmp", {
-    recursive: true,
-  });
-
-  await fs.writeFile(
-    filePath,
-    JSON.stringify(value, null, 2),
-  );
+  await fs.mkdir("engine/tmp", { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(value, null, 2));
 }
 
+// Склеиваем сцены одним пробелом.
+// Двойной перенос строки TTS читал как длинную паузу.
 function narrationFromScript(script) {
   if (!Array.isArray(script?.scenes)) {
-    throw new Error(
-      "В script.json отсутствует массив scenes.",
-    );
+    throw new Error("В script.json отсутствует scenes.");
   }
 
   const parts = script.scenes
-    .map((scene) =>
-      String(scene?.narration || "").trim(),
-    )
-    .filter(Boolean);
+    .map((scene) => String(scene?.narration || "").trim())
+    .filter(Boolean)
+    .map((text) => (/[.!?…:,]$/.test(text) ? text : `${text}.`));
 
   if (!parts.length) {
-    throw new Error(
-      "В сценарии нет текста для озвучки.",
-    );
+    throw new Error("В сценарии нет текста для озвучки.");
   }
 
-  return parts.join("\n\n");
+  return parts.join(" ");
 }
 
 function countWords(text) {
   return String(text || "")
     .trim()
     .split(/\s+/)
-    .filter(Boolean)
-    .length;
+    .filter(Boolean).length;
 }
 
 function buildSpeechPrompt(text) {
   return [
-    "Озвучь следующий текст на русском языке.",
-    "Манера: напряжённый кинематографичный рассказчик.",
-    "Голос собранный, уверенный, без театрального переигрывания.",
-    "Начни сразу с первой фразы, без приветствия.",
-    "Не произноси инструкции, названия сцен и пояснения.",
-    "На коротких фразах делай резкий ритм.",
-    "Перед поворотами оставляй короткую естественную паузу.",
-    "Финальную фразу оборви напряжённо, без морали.",
+    "Прочитай текст на русском языке как живой рассказчик,",
+    "который рассказывает другу реальную историю.",
     "",
-    "ТЕКСТ ДЛЯ ОЗВУЧКИ:",
+    "Манера речи:",
+    "- спокойный мужской голос, уверенный и низкий;",
+    "- говори с интересом, но без театрального переигрывания;",
+    "- не тараторь, держи естественный темп;",
+    "- важные фразы и цифры произноси чуть медленнее и сильнее;",
+    "- перед поворотом сюжета делай короткую естественную паузу;",
+    "- не делай длинных пустых пауз между предложениями;",
+    "- не читай монотонно, как диктор новостей;",
+    "- финальную фразу произнеси напряжённо, будто дальше будет продолжение.",
+    "",
+    "Запрещено:",
+    "- произносить служебные слова, названия сцен и пояснения;",
+    "- добавлять приветствие или прощание;",
+    "- комментировать текст.",
+    "",
+    "Начни сразу с первого слова текста.",
+    "",
+    "ТЕКСТ:",
     text,
   ].join("\n");
 }
 
 function extractAudio(payload) {
-  const parts =
-    payload?.candidates?.[0]?.content?.parts || [];
+  const parts = payload?.candidates?.[0]?.content?.parts || [];
 
   for (const part of parts) {
-    const inline =
-      part.inlineData ||
-      part.inline_data;
+    const inline = part.inlineData || part.inline_data;
 
     if (inline?.data) {
       return {
-        buffer: Buffer.from(
-          inline.data,
-          "base64",
-        ),
+        buffer: Buffer.from(inline.data, "base64"),
         mimeType:
           inline.mimeType ||
           inline.mime_type ||
@@ -171,21 +157,14 @@ function extractAudio(payload) {
     }
   }
 
-  throw new Error(
-    "Gemini TTS не вернул аудиоданные.",
-  );
+  throw new Error("Gemini TTS не вернул аудиоданные.");
 }
 
 function sampleRateFromMime(mimeType) {
-  const match = String(mimeType).match(
-    /rate[=:_-]?(\d+)/i,
-  );
-
+  const match = String(mimeType).match(/rate[=:_-]?(\d+)/i);
   const rate = Number(match?.[1]);
 
-  return Number.isFinite(rate) && rate >= 8_000
-    ? rate
-    : 24_000;
+  return Number.isFinite(rate) && rate >= 8_000 ? rate : 24_000;
 }
 
 async function requestTts(apiKey, text) {
@@ -195,36 +174,26 @@ async function requestTts(apiKey, text) {
     `:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    REQUEST_TIMEOUT_MS,
-  );
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
     const response = await fetch(url, {
       method: "POST",
       signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         contents: [
           {
             role: "user",
-            parts: [
-              {
-                text: buildSpeechPrompt(text),
-              },
-            ],
+            parts: [{ text: buildSpeechPrompt(text) }],
           },
         ],
         generationConfig: {
+          temperature: 0.85,
           responseModalities: ["AUDIO"],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: VOICE,
-              },
+              prebuiltVoiceConfig: { voiceName: VOICE },
             },
           },
         },
@@ -237,18 +206,13 @@ async function requestTts(apiKey, text) {
     try {
       payload = JSON.parse(raw);
     } catch {
-      throw new Error(
-        `Gemini TTS вернул невалидный JSON: ` +
-        safeMessage(raw),
-      );
+      throw new Error(`Gemini TTS вернул невалидный JSON: ${safeMessage(raw)}`);
     }
 
     if (!response.ok) {
       const error = new Error(
-        `Gemini TTS HTTP ${response.status}: ` +
-        safeMessage(raw),
+        `Gemini TTS HTTP ${response.status}: ${safeMessage(raw)}`,
       );
-
       error.status = response.status;
       throw error;
     }
@@ -261,21 +225,12 @@ async function requestTts(apiKey, text) {
 
 async function runFfmpeg(args) {
   try {
-    await execFileAsync(
-      "ffmpeg",
-      ["-y", ...args],
-      {
-        maxBuffer: 10 * 1024 * 1024,
-      },
-    );
+    await execFileAsync("ffmpeg", ["-y", ...args], {
+      maxBuffer: 10 * 1024 * 1024,
+    });
   } catch (error) {
-    const details =
-      error.stderr ||
-      error.stdout ||
-      error.message;
-
     throw new Error(
-      `ffmpeg: ${safeMessage(details)}`,
+      `ffmpeg: ${safeMessage(error.stderr || error.stdout || error.message)}`,
     );
   }
 }
@@ -293,54 +248,31 @@ async function audioDuration(filePath) {
         "default=noprint_wrappers=1:nokey=1",
         filePath,
       ],
-      {
-        maxBuffer: 1024 * 1024,
-      },
+      { maxBuffer: 1024 * 1024 },
     );
 
-    const duration = Number(
-      String(stdout).trim(),
-    );
-
-    return Number.isFinite(duration)
-      ? duration
-      : 0;
+    const duration = Number(String(stdout).trim());
+    return Number.isFinite(duration) ? duration : 0;
   } catch {
     return 0;
   }
 }
 
-async function convertAudio({
-  buffer,
-  mimeType,
-}) {
-  if (
-    !Buffer.isBuffer(buffer) ||
-    buffer.length < MIN_PCM_BYTES
-  ) {
-    throw new Error(
-      `Аудио слишком маленькое: ` +
-      `${buffer?.length || 0} байт.`,
-    );
+async function convertAudio({ buffer, mimeType }) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < MIN_PCM_BYTES) {
+    throw new Error(`Аудио слишком маленькое: ${buffer?.length || 0} байт.`);
   }
 
-  const sampleRate =
-    sampleRateFromMime(mimeType);
+  const sampleRate = sampleRateFromMime(mimeType);
 
-  await fs.mkdir("engine/tmp", {
-    recursive: true,
-  });
+  await fs.mkdir("engine/tmp", { recursive: true });
 
   const isWav =
-    String(mimeType)
-      .toLowerCase()
-      .includes("wav") ||
-    (
-      buffer[0] === 0x52 &&
+    String(mimeType).toLowerCase().includes("wav") ||
+    (buffer[0] === 0x52 &&
       buffer[1] === 0x49 &&
       buffer[2] === 0x46 &&
-      buffer[3] === 0x46
-    );
+      buffer[3] === 0x46);
 
   if (isWav) {
     await fs.writeFile(WAV_PATH, buffer);
@@ -362,11 +294,19 @@ async function convertAudio({
     ]);
   }
 
+  const filters = [
+    SPEED !== 1 ? `atempo=${SPEED}` : null,
+    "acompressor=threshold=-18dB:ratio=3:attack=15:release=180",
+    "loudnorm=I=-16:TP=-1.5:LRA=11",
+  ]
+    .filter(Boolean)
+    .join(",");
+
   await runFfmpeg([
     "-i",
     WAV_PATH,
     "-filter:a",
-    `atempo=${SPEED}`,
+    filters,
     "-ar",
     "48000",
     "-ac",
@@ -380,28 +320,16 @@ async function convertAudio({
 }
 
 function durationBounds(script) {
-  const planned =
-    Number(
-      script.total_estimated_seconds,
-    ) || 50;
+  const planned = Number(script.total_estimated_seconds) || 50;
 
   return {
     planned,
-    minimum: Math.max(
-      ABSOLUTE_MIN_SECONDS,
-      planned * 0.55,
-    ),
-    maximum: Math.min(
-      ABSOLUTE_MAX_SECONDS,
-      Math.max(90, planned * 1.65),
-    ),
+    minimum: Math.max(ABSOLUTE_MIN_SECONDS, planned * 0.55),
+    maximum: Math.min(ABSOLUTE_MAX_SECONDS, Math.max(95, planned * 1.75)),
   };
 }
 
-function acceptableDuration(
-  duration,
-  bounds,
-) {
+function acceptableDuration(duration, bounds) {
   return (
     Number.isFinite(duration) &&
     duration >= bounds.minimum &&
@@ -409,59 +337,31 @@ function acceptableDuration(
   );
 }
 
-async function generateValidVoice({
-  narration,
-  script,
-}) {
+async function generateValidVoice({ narration, script }) {
   const bounds = durationBounds(script);
   const errors = [];
 
-  for (
-    let attempt = 1;
-    attempt <= MAX_ATTEMPTS;
-    attempt += 1
-  ) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     await updateProgress(
       79,
-      `Озвучиваю голосом ${VOICE} ` +
-      `(попытка ${attempt}/${MAX_ATTEMPTS})...`,
+      `Озвучиваю голосом ${VOICE} x${SPEED} ` +
+        `(попытка ${attempt}/${MAX_ATTEMPTS})...`,
     );
 
     const start =
-      (
-        Number(process.env.GITHUB_RUN_NUMBER) ||
-        attempt
-      ) % GEMINI_KEYS.length;
+      (Number(process.env.GITHUB_RUN_NUMBER) || attempt) % GEMINI_KEYS.length;
 
-    for (
-      let offset = 0;
-      offset < GEMINI_KEYS.length;
-      offset += 1
-    ) {
-      const keyIndex =
-        (start + offset) %
-        GEMINI_KEYS.length;
+    for (let offset = 0; offset < GEMINI_KEYS.length; offset += 1) {
+      const keyIndex = (start + offset) % GEMINI_KEYS.length;
 
       try {
-        const audio = await requestTts(
-          GEMINI_KEYS[keyIndex],
-          narration,
-        );
+        const audio = await requestTts(GEMINI_KEYS[keyIndex], narration);
+        const duration = await convertAudio(audio);
 
-        const duration =
-          await convertAudio(audio);
-
-        if (
-          !acceptableDuration(
-            duration,
-            bounds,
-          )
-        ) {
+        if (!acceptableDuration(duration, bounds)) {
           throw new Error(
-            `Аномальная длительность ` +
-            `${duration.toFixed(1)} сек. ` +
-            `Допустимо ${bounds.minimum.toFixed(1)}` +
-            `–${bounds.maximum.toFixed(1)} сек.`,
+            `Длительность ${duration.toFixed(1)} сек вне диапазона ` +
+              `${bounds.minimum.toFixed(1)}–${bounds.maximum.toFixed(1)}.`,
           );
         }
 
@@ -475,21 +375,13 @@ async function generateValidVoice({
         };
       } catch (error) {
         errors.push(
-          `Попытка ${attempt}, ключ ` +
-          `${keyIndex + 1}: ` +
-          safeMessage(error.message, 240),
+          `Попытка ${attempt}, ключ ${keyIndex + 1}: ` +
+            safeMessage(error.message, 200),
         );
 
-        console.error(
-          "TTS не прошёл:",
-          safeMessage(error.message),
-        );
+        console.error("TTS не прошёл:", safeMessage(error.message));
 
-        if (
-          Number(error.status) === 429
-        ) {
-          break;
-        }
+        if (Number(error.status) === 429) break;
       }
     }
 
@@ -500,87 +392,55 @@ async function generateValidVoice({
 
   throw new Error(
     "Не удалось получить корректную озвучку.\n" +
-    errors.slice(-6).join("\n"),
+      errors.slice(-4).join("\n"),
   );
 }
 
 export async function generateVoice() {
   if (!GEMINI_KEYS.length) {
-    throw new Error(
-      "Нет GEMINI_API_KEYS.",
-    );
+    throw new Error("Нет GEMINI_API_KEYS.");
   }
 
-  const verdict =
-    await readJson(VERDICT_PATH);
+  const verdict = await readJson(VERDICT_PATH);
 
   if (verdict.verdict !== "approved") {
-    throw new Error(
-      "Озвучка запрещена: критик не одобрил сценарий.",
-    );
+    throw new Error("Озвучка запрещена: критик не одобрил сценарий.");
   }
 
-  const script =
-    await readJson(SCRIPT_PATH);
+  const script = await readJson(SCRIPT_PATH);
+  const narration = narrationFromScript(script);
 
-  const narration =
-    narrationFromScript(script);
-
-  const result =
-    await generateValidVoice({
-      narration,
-      script,
-    });
+  const result = await generateValidVoice({ narration, script });
 
   const metadata = {
-    schema_version: "1.0",
+    schema_version: "1.1",
     model: MODEL,
     voice: VOICE,
     speed: SPEED,
     language: "ru",
     word_count: countWords(narration),
-    planned_seconds:
-      Number(
-        script.total_estimated_seconds,
-      ) || null,
-    actual_seconds:
-      Math.round(result.duration * 100) / 100,
-    source_mime_type:
-      result.mimeType,
-    source_bytes:
-      result.bytes,
-    generation_attempt:
-      result.attempt,
-    generated_at:
-      new Date().toISOString(),
-    files: {
-      wav: WAV_PATH,
-      mp3: MP3_PATH,
-    },
+    planned_seconds: Number(script.total_estimated_seconds) || null,
+    actual_seconds: Math.round(result.duration * 100) / 100,
+    source_mime_type: result.mimeType,
+    source_bytes: result.bytes,
+    generation_attempt: result.attempt,
+    generated_at: new Date().toISOString(),
+    files: { wav: WAV_PATH, mp3: MP3_PATH },
   };
 
-  await writeJson(
-    META_PATH,
-    metadata,
-  );
+  await writeJson(META_PATH, metadata);
 
   await updateProgress(
     82,
-    `Озвучка готова: ` +
-      `${result.duration.toFixed(1)} сек. ` +
-      "Получаю таймкоды слов...",
+    `Озвучка готова: ${result.duration.toFixed(1)} сек. Получаю таймкоды слов...`,
   );
 
-  if (
-    process.env.SEND_VOICE_PREVIEW !==
-    "false"
-  ) {
+  if (process.env.SEND_VOICE_PREVIEW !== "false") {
     await sendAudio(
       MP3_PATH,
       `Озвучка: "${script.title}"\n` +
-      `${result.duration.toFixed(1)} сек, ` +
-      `${metadata.word_count} слов, ` +
-      `${VOICE} x${SPEED}`,
+        `${result.duration.toFixed(1)} сек, ` +
+        `${metadata.word_count} слов, ${VOICE} x${SPEED}`,
     );
   }
 
@@ -596,20 +456,14 @@ export async function generateVoice() {
 
 const isMain =
   process.argv[1] &&
-  import.meta.url ===
-    pathToFileURL(process.argv[1]).href;
+  import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMain) {
-  generateVoice().catch(
-    async (error) => {
-      console.error(error);
+  generateVoice().catch(async (error) => {
+    console.error(error);
 
-      await failProgress(
-        `Озвучка остановлена:\n` +
-        error.message,
-      );
+    await failProgress(`Озвучка остановлена:\n${error.message}`);
 
-      process.exitCode = 1;
-    },
-  );
+    process.exitCode = 1;
+  });
 }
