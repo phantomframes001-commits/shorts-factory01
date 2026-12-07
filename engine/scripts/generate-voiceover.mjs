@@ -1,6 +1,4 @@
 // engine/scripts/generate-voiceover.mjs
-// Озвучивает финальный, одобренный критиком сценарий целиком через Gemini TTS (Fenrir, x1.12).
-// Если критик отклонил сценарий — озвучка не запускается, пайплайн останавливается с пояснением.
 import { execSync } from "node:child_process";
 import fs from "node:fs/promises";
 import { updateProgress, finalizeProgress, failProgress } from "./telegram-progress.mjs";
@@ -11,6 +9,8 @@ const CHAT_ID = process.env.CHAT_ID;
 
 const VOICE = "Fenrir";
 const SPEED = 1.12;
+const MIN_ACCEPTABLE_SECONDS = 15;
+const MAX_GENERATION_ATTEMPTS = 3;
 
 if (GEMINI_KEYS.length === 0 || !BOT_TOKEN || !CHAT_ID) {
   console.error("Нет обязательных переменных окружения");
@@ -58,14 +58,35 @@ async function callGeminiTTS(apiKey, text) {
 }
 
 function getAudioDurationSeconds(path) {
-  const out = execSync(`ffprobe -v error -show_entries format=duration -of csv=p=0 "${path}"`).toString().trim();
-  return parseFloat(out);
+  try {
+    const out = execSync(`ffprobe -v error -show_entries format=duration -of csv=p=0 "${path}"`).toString().trim();
+    return parseFloat(out) || 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+async function generateOnce(apiKey, fullNarration) {
+  const pcmBuffer = await callGeminiTTS(apiKey, fullNarration);
+
+  await fs.mkdir("engine/tmp", { recursive: true });
+  const rawPath = "engine/tmp/voiceover_raw.pcm";
+  const wavPath = "engine/tmp/voiceover.wav";
+  const finalPath = "engine/tmp/voiceover.mp3";
+
+  await fs.writeFile(rawPath, pcmBuffer);
+  execSync(`ffmpeg -y -f s16le -ar 24000 -ac 1 -i "${rawPath}" "${wavPath}"`, { stdio: "pipe" });
+  execSync(`ffmpeg -y -i "${wavPath}" -filter:a "atempo=${SPEED}" "${finalPath}"`, { stdio: "pipe" });
+
+  const durationSeconds = getAudioDurationSeconds(finalPath);
+  return { finalPath, durationSeconds };
 }
 
 async function main() {
   let verdict = null;
   try {
-    verdict = JSON.parse(await fs.readFile("engine/tmp/critic-verdict.json", "utf-8"));
+    const raw = JSON.parse(await fs.readFile("engine/tmp/critic-verdict.json", "utf-8"));
+    verdict = raw.final || raw;
   } catch (e) {
     await failProgress(`Озвучка: не найден вердикт критика — ${e.message}`);
     process.exit(1);
@@ -73,50 +94,55 @@ async function main() {
 
   if (verdict.verdict !== "approved") {
     await finalizeProgress(
-      `⛔ Озвучка не запущена: критик отклонил сценарий (оценка ${verdict.overall_score}/10).\nНужен новый прогон сценариста — пришлите видео заново.`
+      `⛔ Озвучка не запущена: критик не одобрил сценарий.\nНужен новый прогон — пришлите видео заново.`
     );
-    console.log("Остановлено: сценарий отклонён критиком, озвучка не запускается.");
+    console.log("Остановлено: сценарий не одобрен, озвучка не запускается.");
     return;
   }
 
   const script = JSON.parse(await fs.readFile("engine/tmp/script.json", "utf-8"));
-
-  // Склеиваем текст всех сцен подряд, с паузой между ними (двойной перевод строки помогает TTS выдержать паузу).
   const fullNarration = script.scenes.map((s) => s.narration).join("\n\n");
 
   await updateProgress(90, `Критик одобрил сценарий. Озвучиваю голосом Fenrir (x${SPEED})...`);
 
   let lastError = null;
-  for (const key of GEMINI_KEYS) {
-    try {
-      const pcmBuffer = await callGeminiTTS(key, fullNarration);
+  let result = null;
 
-      await fs.mkdir("engine/tmp", { recursive: true });
-      const rawPath = "engine/tmp/voiceover_raw.pcm";
-      const wavPath = "engine/tmp/voiceover.wav";
-      const finalPath = "engine/tmp/voiceover.mp3";
-
-      await fs.writeFile(rawPath, pcmBuffer);
-      execSync(`ffmpeg -y -f s16le -ar 24000 -ac 1 -i "${rawPath}" "${wavPath}"`, { stdio: "pipe" });
-      execSync(`ffmpeg -y -i "${wavPath}" -filter:a "atempo=${SPEED}" "${finalPath}"`, { stdio: "pipe" });
-
-      const durationSeconds = getAudioDurationSeconds(finalPath);
-
-      await sendAudio(finalPath, `Озвучка готова: "${script.title}" (~${durationSeconds.toFixed(1)} сек реально, план был ~${script.total_estimated_seconds} сек)`);
-      await finalizeProgress(
-        `✅ Озвучка готова: "${script.title}"\nРеальная длина: ${durationSeconds.toFixed(1)} сек (план был ${script.total_estimated_seconds} сек)\n\nСледующий шаг — субтитры и сборка видео.`
-      );
-
-      console.log("Готово: озвучка сгенерирована,", durationSeconds, "сек");
-      return;
-    } catch (e) {
-      lastError = e;
-      console.error("Gemini TTS ключ не сработал, пробую следующий:", e.message);
+  for (let attempt = 1; attempt <= MAX_GENERATION_ATTEMPTS && !result; attempt++) {
+    for (const key of GEMINI_KEYS) {
+      try {
+        const attemptResult = await generateOnce(key, fullNarration);
+        if (attemptResult.durationSeconds < MIN_ACCEPTABLE_SECONDS) {
+          console.error(
+            `Озвучка получилась аномально короткой (${attemptResult.durationSeconds.toFixed(1)}с), попытка ${attempt}/${MAX_GENERATION_ATTEMPTS}, повторяю...`
+          );
+          lastError = new Error(`результат слишком короткий: ${attemptResult.durationSeconds.toFixed(1)}с`);
+          continue;
+        }
+        result = attemptResult;
+        break;
+      } catch (e) {
+        lastError = e;
+        console.error("Gemini TTS ключ не сработал, пробую следующий:", e.message);
+      }
+    }
+    if (result) break;
+    if (attempt < MAX_GENERATION_ATTEMPTS) {
+      await updateProgress(90, `Озвучка получилась некорректной, пробую ещё раз (попытка ${attempt + 1}/${MAX_GENERATION_ATTEMPTS})...`);
     }
   }
 
-  await failProgress(`Озвучка: ОШИБКА — все ключи Gemini не сработали. ${lastError?.message}`);
-  process.exit(1);
+  if (!result) {
+    await failProgress(`Озвучка: ОШИБКА — не удалось получить корректный результат за ${MAX_GENERATION_ATTEMPTS} попытки. ${lastError?.message}`);
+    process.exit(1);
+  }
+
+  await sendAudio(result.finalPath, `Озвучка готова: "${script.title}" (~${result.durationSeconds.toFixed(1)} сек реально, план был ~${script.total_estimated_seconds} сек)`);
+  await finalizeProgress(
+    `✅ Озвучка готова: "${script.title}"\nРеальная длина: ${result.durationSeconds.toFixed(1)} сек (план был ${script.total_estimated_seconds} сек)\n\nСледующий шаг — субтитры и сборка видео.`
+  );
+
+  console.log("Готово: озвучка сгенерирована,", result.durationSeconds, "сек");
 }
 
 main().catch(async (e) => {
