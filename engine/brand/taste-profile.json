@@ -1,0 +1,701 @@
+{
+  "version": "1.0",
+  "updated_note": "Запреты и требования к идеям, собранные из решений Джона.",
+  "banned_tropes": [
+    "двойник героя",
+    "камера показывает самого героя",
+    "герой видит себя на записи",
+    "голос из будущего",
+    "отражение показывает другое",
+    "это был ты",
+    "это была ты",
+    "ии предсказывает будущее",
+    "алиса предсказывает",
+    "умный помощник знает заранее",
+    "что если бы",
+    "вы не поверите",
+    "никто не ожидал",
+    "никто не знает правды",
+    "инструкция из пунктов как правила тоннеля",
+    "двенадцать пунктов инструкции",
+    "наигранный финальный твист с долгим объяснением",
+    "оператор камер наблюдения как единственная завязка",
+    "дипфейк подмена без физической детали",
+    "призрак в зеркале",
+    "подмена личности без улики"
+  ],
+  "required_elements": [
+    "первая фраза называет конкретный бытовой предмет или ситуацию",
+    "в первой фразе есть несостыковка или противоречие",
+    "есть минимум одна неприятная телесная/физическая деталь: запах, температура, звук, вес, след, фактура",
+    "место и ситуация узнаваемы из обычной русской жизни",
+    "сцену реально показать в 2.5D без сложной графики: без толпы с проработанными лицами, без сложных драк, без поворота персонажа на 360 градусов",
+    "финал обрывается новым вопросом, а не объяснением или моралью"
+  ],
+  "tone_preferences": [
+    "бытовой абсурд с физической деталью сильнее, чем мистика в лоб",
+    "лёгкий чёрный юмор уместен, если не ломает напряжение",
+    "узнаваемость важнее оригинальности темы: лучше знакомое место с необычной деталью, чем экзотика"
+  ],
+  "scoring_weights": {
+    "concrete_object_in_hook": 3,
+    "contradiction_in_hook": 3,
+    "physical_detail_present": 3,
+    "household_relatable": 2,
+    "visual_feasible_2_5d": 2,
+    "banned_trope_penalty": -100,
+    "hook_bank_similarity_penalty_per_10_percent": -1
+  },
+  "rejected_examples": [
+    {
+      "hook": "Таксист знает дорогу к твоему дому лучше тебя. Ты переехал вчера.",
+      "verdict": "слабо",
+      "reason": "не страшно и не абсурдно, просто нейтральный факт"
+    },
+    {
+      "hook": "Алиса ответила не на тот вопрос, который я задам через минуту.",
+      "verdict": "отклонено",
+      "reason": "ИИ предсказывает будущее, запрещённый троп"
+    },
+    {
+      "hook": "Покупатель с Авито присылает фото, где ты спишь в его квартире.",
+      "verdict": "отклонено",
+      "reason": "наигранно, троп слежки через фото/камеру"
+    }
+  ],
+  "accepted_direction_examples": [
+    "Сосед сверху затопил тебя. Вода тёплая и пахнет йодом.",
+    "Ты нашёл под ванной детский зуб. Потом ещё один.",
+    "В холодильнике появился чужой пакет молока с твоей фамилией."
+  ]
+}
+// engine/steps/write.mjs
+// Сценарист: сам придумывает идею, проверяет её по Taste Profile,
+// строит сценарий через вариант A + вариант B + слияние,
+// сам себя оценивает и коротко сообщает в Telegram, что выбрал.
+// Критик дальше проверяет и чинит — этот файл не останавливает конвейер.
+
+import fs from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { callGemini, callGroq } from "../lib/llm.mjs";
+import { updateProgress, failProgress, sendMessage } from "../lib/telegram.mjs";
+
+const WORLD_BIBLE_PATH =
+  process.env.WORLD_BIBLE_PATH || "engine/world-bibles/survival_01.json";
+const ANALYSIS_PATH = "engine/tmp/analysis.json";
+const HOOK_BANK_PATH = "engine/state/hook-bank.json";
+const TASTE_PROFILE_PATH = "engine/brand/taste-profile.json";
+const OUTPUT_PATH = "engine/tmp/script.json";
+const DEBUG_DIR = "engine/tmp/debug";
+
+const TARGET_MIN_SECONDS = Number(process.env.TARGET_MIN_SECONDS) || 40;
+const TARGET_MAX_SECONDS = Number(process.env.TARGET_MAX_SECONDS) || 80;
+const MIN_SCENES = 5;
+const MAX_SCENES = 12;
+const MIN_SENSORY_DETAILS = 2;
+const HOOK_MAX_SECONDS = 2;
+const HOOK_MAX_WORDS = 12;
+const IDEA_COUNT = Number(process.env.IDEA_COUNT) || 3;
+
+export const BEAT_ROLES = [
+  "hook", "open_loop", "setup", "problem",
+  "consequence", "inventory", "turn", "cliffhanger",
+];
+
+const BEAT_GUIDE = `
+hook:
+- первая сцена;
+- максимум 2 секунды;
+- максимум ${HOOK_MAX_WORDS} значимых слов;
+- конкретный предмет или ситуация плюс несостыковка сразу;
+- без вступления и представления героя.
+open_loop:
+- появляется не позже второй сцены;
+- обещает важный ответ или опасность;
+- не раскрывается сразу.
+setup:
+- конкретный герой, место и исходные условия.
+problem:
+- конкретная проблема с числом, сроком или ограничением.
+consequence:
+- следствие предыдущего решения;
+- решённая проблема должна создавать следующую.
+inventory:
+- что есть у героя, чего не хватает и что можно потерять.
+turn:
+- новое обстоятельство меняет расклад.
+cliffhanger:
+- последняя сцена;
+- новая угроза или открытие;
+- резкий обрыв без морали и вывода.
+`.trim();
+
+const OUTPUT_SCHEMA = `
+{
+  "title": "рабочее название",
+  "total_estimated_seconds": 60,
+  "ending_type": "короткий_тег_развязки",
+  "scenes": [
+    {
+      "scene_number": 1,
+      "beat_role": "hook",
+      "narration": "текст озвучки",
+      "sensory_details": ["конкретная видимая или слышимая деталь", "вторая деталь"],
+      "estimated_seconds": 2,
+      "tension_level": 5
+    }
+  ]
+}
+`.trim();
+
+async function readJson(filePath, fallback = null) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJson(filePath, value) {
+  await fs.mkdir(filePath.split("/").slice(0, -1).join("/"), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(value, null, 2));
+}
+
+async function saveDebug(fileName, value) {
+  try {
+    await fs.mkdir(DEBUG_DIR, { recursive: true });
+    await fs.writeFile(
+      `${DEBUG_DIR}/${fileName}`,
+      typeof value === "string" ? value : JSON.stringify(value, null, 2),
+    );
+  } catch (error) {
+    console.error("Отладочный файл не сохранён:", error.message);
+  }
+}
+
+function cleanString(value, maxLength = 1000) {
+  return String(value || "").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+function normalizeForMatch(value) {
+  return cleanString(value)
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[^a-zа-я0-9\s]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function wordSet(value) {
+  return new Set(normalizeForMatch(value).split(" ").filter((w) => w.length > 2));
+}
+
+function similarity(left, right) {
+  const a = wordSet(left);
+  const b = wordSet(right);
+  if (!a.size || !b.size) return 0;
+  let common = 0;
+  for (const word of a) if (b.has(word)) common += 1;
+  return common / (a.size + b.size - common);
+}
+
+function countWords(value) {
+  return cleanString(value).split(/\s+/).filter(Boolean).length;
+}
+
+function countSentences(value) {
+  return cleanString(value).split(/(?<=[.!?…])\s+/).filter(Boolean);
+}
+
+async function loadTasteProfile() {
+  const fallback = {
+    banned_tropes: [],
+    required_elements: [],
+    scoring_weights: {
+      concrete_object_in_hook: 3,
+      contradiction_in_hook: 3,
+      physical_detail_present: 3,
+      household_relatable: 2,
+      visual_feasible_2_5d: 2,
+      banned_trope_penalty: -100,
+      hook_bank_similarity_penalty_per_10_percent: -1,
+    },
+  };
+  const loaded = await readJson(TASTE_PROFILE_PATH, null);
+  if (!loaded) return fallback;
+  return { ...fallback, ...loaded };
+}
+
+function referenceNotes(analysis) {
+  if (!analysis || typeof analysis !== "object") {
+    return [
+      "Хук: резкий конкретный предмет или ситуация в первые 2 секунды.",
+      "Темп: новый визуальный или сюжетный импульс каждые 2-4 секунды.",
+      "Референс не определён, не копируй никакую конкретную тему.",
+    ].join("\n");
+  }
+  const lines = [];
+  if (analysis.hook_description) lines.push(`Хук: ${analysis.hook_description}`);
+  if (analysis.pacing_notes) lines.push(`Темп: ${analysis.pacing_notes}`);
+  if (analysis.estimated_cuts_per_10s) {
+    lines.push(`Монтаж: примерно ${analysis.estimated_cuts_per_10s} смен плана за 10 секунд.`);
+  }
+  if (analysis.notes_for_scriptwriter) {
+    lines.push(`Заметки сценаристу: ${analysis.notes_for_scriptwriter}`);
+  }
+  return lines.length ? lines.join("\n") : "Полезных заметок из референса нет.";
+}
+
+function hookBankNote(hookBank) {
+  if (!Array.isArray(hookBank) || !hookBank.length) {
+    return "Банк прошлых сценариев пуст.";
+  }
+  const list = hookBank
+    .slice(-8)
+    .map((item, i) => `${i + 1}. Хук: "${item.hook}" | Развязка: ${item.ending_type || "неизвестно"}`)
+    .join("\n");
+  return [
+    "ПРОШЛЫЕ ОДОБРЕННЫЕ ХУКИ И РАЗВЯЗКИ:",
+    list,
+    "",
+    "Это список запрещённых повторов. Не копируй формулировку, ситуацию или тип развязки.",
+  ].join("\n");
+}
+function buildIdeaPrompt({ worldBible, notes, bankNote, tasteProfile, count }) {
+  const banned = tasteProfile.banned_tropes.length
+    ? tasteProfile.banned_tropes.map((t) => `- ${t}`).join("\n")
+    : "- нет явных запретов";
+  const required = tasteProfile.required_elements.length
+    ? tasteProfile.required_elements.map((t) => `- ${t}`).join("\n")
+    : "- нет явных требований";
+
+  return `
+Ты придумываешь идеи для короткого русского вертикального видео (TikTok).
+
+МИР-БИБЛИЯ КАНАЛА:
+${JSON.stringify(worldBible, null, 2)}
+
+РИТМ РЕФЕРЕНСА:
+${notes}
+
+${bankNote}
+
+СТРОГО ЗАПРЕЩЕНО использовать эти ходы в идее:
+${banned}
+
+ОБЯЗАТЕЛЬНО, чтобы идея соответствовала:
+${required}
+
+Придумай ровно ${count} разные идеи. Каждая идея — это:
+- hook: первая фраза, максимум ${HOOK_MAX_WORDS} значимых слов, называет конкретный предмет/ситуацию и несостыковку;
+- situation: одно предложение, что происходит дальше;
+- physical_detail: одна конкретная телесная/физическая деталь (запах, температура, звук, вес, след, фактура);
+- why_it_works: одна строка, почему это цепляет.
+
+Идеи должны быть РАЗНЫМИ по ситуации, не вариациями одного и того же.
+
+Ответь одним JSON-массивом без markdown:
+[
+  { "hook": "...", "situation": "...", "physical_detail": "...", "why_it_works": "..." }
+]
+`.trim();
+}
+
+function validIdeaList(value) {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (item) =>
+        item &&
+        typeof item.hook === "string" &&
+        typeof item.situation === "string" &&
+        typeof item.physical_detail === "string",
+    )
+  );
+}
+
+async function generateIdeas({ worldBible, notes, bankNote, tasteProfile }) {
+  const prompt = buildIdeaPrompt({ worldBible, notes, bankNote, tasteProfile, count: IDEA_COUNT });
+  const request = {
+    step: "write_ideas",
+    temperature: 0.95,
+    maxTokens: 2_500,
+    json: true,
+    validate: validIdeaList,
+    system: "Ты изобретательный автор коротких историй для TikTok. Пиши по-русски, конкретно, без воды.",
+    prompt,
+  };
+
+  try {
+    return (await callGemini(request)).data;
+  } catch (error) {
+    console.error("Gemini-идеи недоступны, резервный Groq:", error.message);
+    return (await callGroq({ ...request, step: "write_ideas_groq" })).data;
+  }
+}
+
+function scoreIdea(idea, tasteProfile, hookBank) {
+  const weights = tasteProfile.scoring_weights || {};
+  const text = `${idea.hook} ${idea.situation} ${idea.physical_detail}`;
+  const normalized = normalizeForMatch(text);
+
+  for (const trope of tasteProfile.banned_tropes || []) {
+    if (normalized.includes(normalizeForMatch(trope))) {
+      return { score: weights.banned_trope_penalty ?? -100, reasons: [`запрещённый троп: ${trope}`] };
+    }
+  }
+
+  let score = 0;
+  const reasons = [];
+
+  const hookWords = countWords(idea.hook);
+  if (hookWords > 0 && hookWords <= HOOK_MAX_WORDS) {
+    score += weights.concrete_object_in_hook ?? 3;
+    reasons.push("хук короткий и конкретный");
+  }
+
+  if (/но|хотя|а|однако|при этом/i.test(idea.situation || "")) {
+    score += weights.contradiction_in_hook ?? 3;
+    reasons.push("есть несостыковка в развитии");
+  }
+
+  if (cleanString(idea.physical_detail).length >= 8) {
+    score += weights.physical_detail_present ?? 3;
+    reasons.push("физическая деталь присутствует");
+  }
+
+  score += weights.household_relatable ?? 2;
+  score += weights.visual_feasible_2_5d ?? 2;
+
+  let maxSimilarity = 0;
+  for (const saved of (hookBank || []).slice(-10)) {
+    const sim = similarity(idea.hook, saved.hook);
+    if (sim > maxSimilarity) maxSimilarity = sim;
+  }
+  if (maxSimilarity > 0) {
+    const penalty =
+      Math.round(maxSimilarity * 10) *
+      (weights.hook_bank_similarity_penalty_per_10_percent ?? -1);
+    score += penalty;
+    if (maxSimilarity >= 0.5) reasons.push("похоже на прошлый одобренный хук");
+  }
+
+  return { score, reasons };
+}
+
+function pickBestIdea(ideas, tasteProfile, hookBank) {
+  const scored = ideas.map((idea) => ({
+    idea,
+    ...scoreIdea(idea, tasteProfile, hookBank),
+  }));
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+async function announceIdea(best, scoredList) {
+  const reasonsLine = best.reasons.length
+    ? best.reasons.join(", ")
+    : "подходит по формату";
+
+  const text = [
+    "Выбрал идею для ролика.",
+    "",
+    `Хук: «${cleanString(best.idea.hook, 160)}»`,
+    `Дальше: ${cleanString(best.idea.situation, 200)}`,
+    `Деталь: ${cleanString(best.idea.physical_detail, 160)}`,
+    "",
+    `Почему эта: ${reasonsLine}.`,
+    scoredList.length > 1
+      ? `Рассмотрел ещё ${scoredList.length - 1} вариант(а), эта сильнее.`
+      : "",
+    "",
+    "Собираю сценарий.",
+  ].filter(Boolean).join("\n");
+
+  try {
+    await sendMessage(text);
+  } catch (error) {
+    console.error("Не удалось отправить карточку идеи:", error.message);
+  }
+}
+
+function buildRetentionCard(idea) {
+  return `
+ВЫБРАННАЯ ИДЕЯ (используй именно её, не придумывай другую тему):
+- Хук: ${idea.hook}
+- Ситуация: ${idea.situation}
+- Физическая деталь: ${idea.physical_detail}
+`.trim();
+}
+function buildCommonRules(tasteProfile) {
+  const banned = (tasteProfile.banned_tropes || [])
+    .map((t) => `- ${t}`).join("\n") || "- нет";
+  const required = (tasteProfile.required_elements || [])
+    .map((t) => `- ${t}`).join("\n") || "- нет";
+
+  return `
+ЖЁСТКИЕ ТРЕБОВАНИЯ:
+1. От ${MIN_SCENES} до ${MAX_SCENES} сцен.
+2. Общая длительность: ${TARGET_MIN_SECONDS}-${TARGET_MAX_SECONDS} секунд.
+3. Первая сцена имеет beat_role "hook".
+4. Хук длится не больше ${HOOK_MAX_SECONDS} секунд.
+5. Хук содержит максимум ${HOOK_MAX_WORDS} значимых слов.
+6. В первых двух сценах есть open_loop.
+7. Последняя сцена имеет beat_role "cliffhanger".
+8. В каждой сцене минимум ${MIN_SENSORY_DETAILS} сенсорные детали: свет, звук, температура, текстура, запах, предмет, движение.
+9. Используй конкретные числа: время, расстояние, количество, вес.
+10. Каждая сцена меняет ситуацию, пустые описания запрещены.
+11. Не используй мораль, объяснение урока или итоговый совет.
+12. ФРАЗЫ В NARRATION ПИШИ КОРОТКО: большинство фраз до 8-10 слов, хотя бы одна фраза на сцену из 2-4 слов. Не пиши книжные обороты с "который", "после того как" в одном предложении — разбивай на два.
+13. Не используй сложные сцены, которые нельзя показать в 2.5D: без густой толпы с лицами, без сложных драк, без поворота персонажа на 360 градусов.
+14. Ответ — один JSON-объект без markdown.
+
+ЗАПРЕЩЕНО ПО СМЫСЛУ (не используй эти ходы нигде в сюжете):
+${banned}
+
+ОБЯЗАТЕЛЬНО ПО СМЫСЛУ:
+${required}
+
+РОЛИ БИТОВ:
+${BEAT_GUIDE}
+
+ФОРМАТ:
+${OUTPUT_SCHEMA}
+`.trim();
+}
+
+const ANGLE_A = `
+Создай сценарий с максимально сильной причинной цепочкой.
+Каждое действие героя меняет ситуацию. Каждое решение создаёт новую проблему.
+`.trim();
+
+const ANGLE_B = `
+Создай независимый вариант с максимальным эффектом присутствия.
+Используй свет, звук, температуру, текстуры, движение и точные числа.
+Напряжение создавай конкретными деталями, а не словами о страхе.
+`.trim();
+
+function buildVariantPrompt({ worldBible, notes, bankNote, card, rules, angle }) {
+  return `
+Ты профессиональный сценарист вертикальных сюжетных видео.
+
+МИР-БИБЛИЯ КАНАЛА:
+${JSON.stringify(worldBible, null, 2)}
+
+РИТМ РЕФЕРЕНСА:
+${notes}
+
+${bankNote}
+
+${card}
+
+ТВОЙ ТВОРЧЕСКИЙ УГОЛ:
+${angle}
+
+${rules}
+`.trim();
+}
+
+function buildMergePrompt({ worldBible, notes, bankNote, card, rules, variantA, variantB }) {
+  return `
+Ты главный редактор вертикальных сюжетных видео.
+
+МИР-БИБЛИЯ:
+${JSON.stringify(worldBible, null, 2)}
+
+РИТМ РЕФЕРЕНСА:
+${notes}
+
+${bankNote}
+
+${card}
+
+ВАРИАНТ A:
+${JSON.stringify(variantA, null, 2)}
+
+ВАРИАНТ B:
+${JSON.stringify(variantB, null, 2)}
+
+Создай один цельный сценарий. Возьми причинную цепочку из A, сенсорную конкретику из B,
+сильнейший хук и наиболее напряжённую развязку. Не склеивай механически, удали повторы.
+
+${rules}
+`.trim();
+}
+
+function clamp(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+function uniqueStrings(values, max = 6) {
+  if (!Array.isArray(values)) return [];
+  return [...new Set(values.map((v) => cleanString(v, 140)).filter((v) => v.length >= 3))].slice(0, max);
+}
+
+function fallbackRole(index, total) {
+  if (index === 0) return "hook";
+  if (index === 1) return "open_loop";
+  if (index === 2) return "setup";
+  if (index === total - 1) return "cliffhanger";
+  if (index === total - 2) return "turn";
+  return index % 2 === 0 ? "problem" : "consequence";
+}
+
+function normalizeScene(raw, index, total) {
+  const role = cleanString(raw?.beat_role, 40);
+  return {
+    scene_number: index + 1,
+    beat_role: BEAT_ROLES.includes(role) ? role : fallbackRole(index, total),
+    narration: cleanString(raw?.narration, 1200),
+    sensory_details: uniqueStrings(raw?.sensory_details),
+    estimated_seconds: clamp(raw?.estimated_seconds, 0.5, 20, index === 0 ? 2 : 6),
+    tension_level: Math.round(clamp(raw?.tension_level, 0, 8, 4)),
+  };
+}
+
+function normalizeScript(raw) {
+  const rawScenes = Array.isArray(raw?.scenes) ? raw.scenes.slice(0, MAX_SCENES) : [];
+  const scenes = rawScenes.map((s, i) => normalizeScene(s, i, rawScenes.length));
+
+  if (scenes.length) {
+    scenes[0].beat_role = "hook";
+    scenes[0].estimated_seconds = Math.min(scenes[0].estimated_seconds, HOOK_MAX_SECONDS);
+    const hasEarlyLoop = scenes.slice(0, 2).some((s) => s.beat_role === "open_loop");
+    if (scenes.length > 1 && !hasEarlyLoop) scenes[1].beat_role = "open_loop";
+    scenes.at(-1).beat_role = "cliffhanger";
+  }
+
+  const total = scenes.reduce((sum, s) => sum + s.estimated_seconds, 0);
+
+  return {
+    title: cleanString(raw?.title, 120) || "Без названия",
+    total_estimated_seconds: Math.round(total * 10) / 10,
+    ending_type: cleanString(raw?.ending_type, 60) || "открытый",
+    scenes,
+  };
+}
+
+function selfAssess(script) {
+  const notes = [];
+  const hook = script.scenes[0]?.narration || "";
+  const hookWords = countWords(hook);
+
+  if (hookWords > HOOK_MAX_WORDS) notes.push(`хук длиннее нормы: ${hookWords} слов`);
+
+  let shortPhrases = 0;
+  let totalPhrases = 0;
+  for (const scene of script.scenes) {
+    const sentences = countSentences(scene.narration);
+    totalPhrases += sentences.length;
+    shortPhrases += sentences.filter((s) => countWords(s) <= 4).length;
+  }
+
+  if (totalPhrases > 0 && shortPhrases === 0) {
+    notes.push("нет ни одной короткой рубленой фразы во всём ролике");
+  }
+
+  return {
+    hook_word_count: hookWords,
+    total_phrases: totalPhrases,
+    short_phrases: shortPhrases,
+    notes,
+  };
+}
+
+async function generateVariant({ worldBible, notes, bankNote, card, rules, angle, label }) {
+  const request = {
+    step: `write_${label}`,
+    temperature: label === "a" ? 0.75 : 0.9,
+    maxTokens: 6_000,
+    json: true,
+    prompt: buildVariantPrompt({ worldBible, notes, bankNote, card, rules, angle }),
+    system: "Ты сценарист коротких вертикальных видео. Пиши по-русски, конкретно, без клише.",
+  };
+
+  try {
+    return (await callGemini(request)).data;
+  } catch (error) {
+    console.error(`Gemini вариант ${label} недоступен, Groq:`, error.message);
+    return (await callGroq({ ...request, step: `write_${label}_groq` })).data;
+  }
+}
+
+export async function writeScript() {
+  await updateProgress(45, "Придумываю идею ролика...");
+
+  const [worldBible, hookBank, analysis, tasteProfile] = await Promise.all([
+    readJson(WORLD_BIBLE_PATH, {}),
+    readJson(HOOK_BANK_PATH, []),
+    readJson(ANALYSIS_PATH, null),
+    loadTasteProfile(),
+  ]);
+
+  const notes = referenceNotes(analysis);
+  const bankNote = hookBankNote(hookBank);
+
+  const ideas = await generateIdeas({ worldBible, notes, bankNote, tasteProfile });
+  const scoredIdeas = pickBestIdea(ideas, tasteProfile, hookBank);
+  const best = scoredIdeas[0];
+
+  await saveDebug("ideas.json", scoredIdeas);
+  await announceIdea(best, scoredIdeas);
+
+  await updateProgress(48, "Пишу сценарий по выбранной идее...");
+
+  const card = buildRetentionCard(best.idea);
+  const rules = buildCommonRules(tasteProfile);
+
+  const [variantA, variantB] = await Promise.all([
+    generateVariant({ worldBible, notes, bankNote, card, rules, angle: ANGLE_A, label: "a" }),
+    generateVariant({ worldBible, notes, bankNote, card, rules, angle: ANGLE_B, label: "b" }),
+  ]);
+
+  await saveDebug("variant-a.json", variantA);
+  await saveDebug("variant-b.json", variantB);
+
+  const mergeRequest = {
+    step: "write_merge",
+    temperature: 0.6,
+    maxTokens: 6_000,
+    json: true,
+    prompt: buildMergePrompt({ worldBible, notes, bankNote, card, rules, variantA, variantB }),
+    system: "Ты главный редактор. Пиши по-русски, цельно, без повторов.",
+  };
+
+  let merged;
+  try {
+    merged = (await callGemini(mergeRequest)).data;
+  } catch (error) {
+    console.error("Gemini-слияние недоступно, Groq:", error.message);
+    merged = (await callGroq({ ...mergeRequest, step: "write_merge_groq" })).data;
+  }
+
+  const script = normalizeScript(merged);
+  const assessment = selfAssess(script);
+  script.chosen_idea = best.idea;
+  script.self_assessment = assessment;
+
+  await writeJson(OUTPUT_PATH, script);
+  await saveDebug("script-final.json", script);
+
+  await updateProgress(50, `Сценарий готов: "${script.title}", ${script.scenes.length} сцен.`);
+
+  return script;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  writeScript().catch(async (error) => {
+    console.error(error);
+    await failProgress(
+      `Не получилось собрать сценарий.\n${error.message}\n\nПопробую ещё раз при следующем запуске.`,
+    );
+    process.exitCode = 1;
+  });
+}
+
+// ===== КОНЕЦ ФАЙЛА =====
